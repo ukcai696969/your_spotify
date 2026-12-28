@@ -345,16 +345,16 @@ export const useTheme = () => {
               mode: "dark",
               primary: { main: accent, contrastText: "#0b0b14" },
               secondary: { main: MIDNIGHT_SECONDARY, contrastText: "#171106" },
-              background: { default: "#08080f", paper: "#12121f" },
+              background: { default: "#141424", paper: "#23233a" },
               text: {
                 primary: "#f4f1ff",
-                secondary: "rgba(220, 214, 245, 0.72)",
-                disabled: "rgba(220, 214, 245, 0.38)",
+                secondary: "rgba(232, 228, 255, 0.88)",
+                disabled: "rgba(232, 228, 255, 0.55)",
               },
-              divider: "rgba(167, 139, 250, 0.18)",
+              divider: "rgba(196, 181, 253, 0.32)",
               action: {
-                hover: "rgba(167, 139, 250, 0.10)",
-                selected: "rgba(167, 139, 250, 0.20)",
+                hover: "rgba(196, 181, 253, 0.16)",
+                selected: "rgba(196, 181, 253, 0.28)",
               },
             }
           : {

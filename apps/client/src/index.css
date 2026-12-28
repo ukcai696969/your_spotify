@@ -122,29 +122,29 @@ h6 {
   --primary-tuple: 244, 241, 255;
   --primary: rgb(var(--primary-tuple));
 
-  --text-grey: #a49fc0;
-  --border-color: rgba(167, 139, 250, 0.22);
+  --text-grey: #c9c4e6;
+  --border-color: rgba(196, 181, 253, 0.38);
 
-  --hover: #1d1d30;
-  --selected: #2a2444;
+  --hover: #2c2c47;
+  --selected: #3b3266;
 
-  --background: rgba(20, 20, 34, 0.94);
-  --content-background: #0a0a14;
+  --background: rgba(38, 38, 60, 0.96);
+  --content-background: #1b1b2e;
 
   --text-on-light: rgb(244, 241, 255);
   --text-on-dark: rgb(244, 241, 255);
-  --code-background: #262640;
+  --code-background: #343450;
 
-  --divider: rgba(167, 139, 250, 0.16);
+  --divider: rgba(196, 181, 253, 0.30);
 
-  --input-background-color: rgba(167, 139, 250, 0.14);
-  --input-background-color-hover: rgba(167, 139, 250, 0.24);
+  --input-background-color: rgba(196, 181, 253, 0.22);
+  --input-background-color-hover: rgba(196, 181, 253, 0.34);
 
-  --shortcut-background: #332d55;
+  --shortcut-background: #4a4278;
 }
 
 body.midnight-vars {
-  background-color: #08080f;
+  background-color: #141424;
   background-image:
     radial-gradient(
       900px 500px at 85% -10%,
@@ -156,7 +156,7 @@ body.midnight-vars {
       rgba(232, 177, 90, 0.12),
       transparent 60%
     ),
-    linear-gradient(160deg, #0d0b1c 0%, #08080f 55%, #0a0812 100%);
+    linear-gradient(160deg, #1d1936 0%, #141424 55%, #191430 100%);
   background-attachment: fixed;
   color: var(--primary);
 }
@@ -170,6 +170,18 @@ body.midnight-vars {
   outline-offset: 2px;
 }
 
+.midnight-vars button,
+.midnight-vars a,
+.midnight-vars input,
+.midnight-vars select,
+.midnight-vars textarea {
+  color: var(--primary);
+}
+
+.midnight-vars button {
+  border-color: rgba(196, 181, 253, 0.45);
+}
+
 /* Midnight toggle pill (injected by services/theme.ts). */
 .midnight-theme-toggle {
   position: fixed;
@@ -179,7 +191,7 @@ body.midnight-vars {
   padding: 7px 14px;
   border-radius: 999px;
   border: 1px solid rgba(167, 139, 250, 0.45);
-  background: rgba(18, 18, 31, 0.88);
+  background: rgba(42, 42, 68, 0.95);
   color: #e9e4ff;
   font: inherit;
   font-size: 0.82rem;
