@@ -171,6 +171,9 @@ export class QueuedHttpClient {
         ? JSON.stringify(queueItem.config.data)
         : undefined,
       credentials: "include",
+      // No fetch may hang forever: this queue is serial, so one stuck
+      // request blocks everything behind it (including login).
+      signal: AbortSignal.timeout(15000),
     };
 
     const response = await fetch(url, payload);
