@@ -72,8 +72,13 @@ router.get("/spotify/callback", withGlobalPreferences, async (req, res) => {
   const { code, state } = validate(query, spotifyCallback);
 
   try {
+    // Express serialises object cookies as "j:{...}"; cookie-parser does
+    // not always hand them back as objects, so accept string forms too.
+    const rawCookie: unknown = req.cookies[OAUTH_COOKIE_NAME];
     const cookie = spotifyCallbackOAuthCookie.parse(
-      req.cookies[OAUTH_COOKIE_NAME],
+      typeof rawCookie === "string"
+        ? JSON.parse(rawCookie.replace(/^j:/, ""))
+        : rawCookie,
     );
 
     if (state !== cookie.state) {
