@@ -4,6 +4,7 @@ import { app } from "../app";
 import { checkBlacklistConsistency, connect } from "../database";
 import { fixRunningImportsAtStart } from "../database/queries/importer";
 import { dbLoop } from "../spotify/looper";
+import { startDiscordRecapScheduler } from "../tools/discordRecap";
 import { get, getWithDefault } from "../tools/env";
 import { logger } from "../tools/logger";
 
@@ -56,6 +57,7 @@ export function startServer() {
         );
       }
       dbLoop().catch(logger.error);
+      startDiscordRecapScheduler();
     })
     .catch(console.error);
 }

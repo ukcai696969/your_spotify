@@ -363,3 +363,23 @@ export const deleteInfos = (infoIds: string[]) =>
   InfosModel.deleteMany({
     _id: { $in: infoIds.map((id) => new Types.ObjectId(id)) },
   });
+
+/**
+ * The instance's primary user for single-user fork features (Discord
+ * recap, public now-playing): the oldest admin, else the oldest user.
+ * Tokens are never included.
+ */
+export const getFirstAdminOrUser = async (): Promise<User | null> => {
+  const admin = await UserModel.findOne(
+    { admin: true },
+    "-tracks -accessToken -refreshToken",
+  ).sort({ _id: "asc" });
+  if (admin) {
+    return admin as unknown as User;
+  }
+  const first = await UserModel.findOne(
+    {},
+    "-tracks -accessToken -refreshToken",
+  ).sort({ _id: "asc" });
+  return (first as unknown as User) ?? null;
+};

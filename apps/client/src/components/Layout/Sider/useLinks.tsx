@@ -16,8 +16,16 @@ import {
   ShareOutlined,
   Speed,
   SpeedOutlined,
+  CardGiftcard,
+  CardGiftcardOutlined,
+  LocalFireDepartment,
+  LocalFireDepartmentOutlined,
+  Repeat,
+  PlayCircle,
+  PlayCircleOutlined,
 } from "@mui/icons-material";
 import { useSelector } from "react-redux";
+
 import { selectAffinityEnabled } from "../../../services/redux/modules/settings/selector";
 import { compact } from "../../../services/tools";
 import { SiderCategory } from "./types";
@@ -64,6 +72,35 @@ export function useLinks() {
           link: "/top/albums",
           icon: <AlbumOutlined />,
           iconOn: <Album />,
+        },
+      ],
+    },
+    {
+      label: "Cai's extras",
+      items: [
+        {
+          label: "Monthly Wrapped",
+          link: "/wrapped",
+          icon: <CardGiftcardOutlined />,
+          iconOn: <CardGiftcard />,
+        },
+        {
+          label: "Streaks",
+          link: "/streaks",
+          icon: <LocalFireDepartmentOutlined />,
+          iconOn: <LocalFireDepartment />,
+        },
+        {
+          label: "On repeat",
+          link: "/on-repeat",
+          icon: <Repeat />,
+          iconOn: <Repeat />,
+        },
+        {
+          label: "Now playing",
+          link: "/now-playing",
+          icon: <PlayCircleOutlined />,
+          iconOn: <PlayCircle />,
         },
       ],
     },

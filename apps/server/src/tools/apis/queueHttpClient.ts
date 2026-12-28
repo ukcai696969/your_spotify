@@ -202,9 +202,15 @@ export class QueuedHttpClient {
 
       const retryAfterMs = this.parseRetryAfterHeader(response);
       await this.sleep(retryAfterMs);
+      // The item is back in the queue and will resolve/reject when it is
+      // retried; do not also settle it with the 429 response here.
+      return;
     }
 
-    const data = await response.json();
+    // 204 No Content (e.g. Spotify currently-playing with nothing playing,
+    // or playback commands) has no JSON body to parse.
+    const text = await response.text();
+    const data = text ? JSON.parse(text) : undefined;
     queueItem.resolve({
       data,
       status: response.status,

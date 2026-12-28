@@ -20,6 +20,21 @@ interface SpotifyPlaylist {
   owner: { id: string };
 }
 
+export interface SpotifyCreatedPlaylist {
+  id: string;
+  name: string;
+  public: boolean | null;
+  external_urls?: { spotify?: string };
+}
+
+export interface SpotifyCurrentlyPlaying {
+  is_playing: boolean;
+  progress_ms: number | null;
+  timestamp?: number;
+  currently_playing_type?: string;
+  item: SpotifyTrack | null;
+}
+
 export class SpotifyAPI {
   constructor(private readonly userId: string) {}
 
@@ -103,12 +118,41 @@ export class SpotifyAPI {
     return this.handleAddIdsToPlaylist(id, ids);
   }
 
-  public async createPlaylist(name: string, ids: string[]) {
+  public async createPlaylist(
+    name: string,
+    ids: string[],
+    options?: { public?: boolean; description?: string },
+  ): Promise<SpotifyCreatedPlaylist> {
     const client = await this.checkToken();
     const { data } = await client.post(`/me/playlists`, {
-      data: { name, public: true, collaborative: false, description: "" },
+      data: {
+        name,
+        // Defaults preserve the historical behaviour of this method.
+        public: options?.public ?? true,
+        collaborative: false,
+        description: options?.description ?? "",
+      },
     });
-    return this.handleAddIdsToPlaylist(data.id, ids);
+    await this.handleAddIdsToPlaylist(data.id, ids);
+    return data as SpotifyCreatedPlaylist;
+  }
+
+  /**
+   * Live playback state. Requires the user-read-currently-playing scope;
+   * tokens issued before that scope was added get a 403 from Spotify,
+   * which callers should treat as "fall back to history" until re-login.
+   * Returns null when Spotify reports nothing playing (204).
+   */
+  public async currentlyPlaying(): Promise<SpotifyCurrentlyPlaying | null> {
+    const client = await this.checkToken();
+    const res = await client.get<SpotifyCurrentlyPlaying | undefined>(
+      "/me/player/currently-playing",
+      { priority: "high" },
+    );
+    if (res.status === 204 || !res.data) {
+      return null;
+    }
+    return res.data;
   }
 
   async getTrack(id: string) {

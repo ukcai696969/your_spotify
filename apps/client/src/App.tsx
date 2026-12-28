@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { BrowserRouter, Routes, Route } from "react-router-dom";
+import { BrowserRouter, Routes, Route, useLocation } from "react-router-dom";
 import { useMediaQuery } from "@mui/material";
 import { ThemeProvider } from "@mui/system";
 import { useSelector } from "react-redux";
@@ -28,6 +28,10 @@ import TrackStats from "./scenes/TrackStats";
 import LongestSessions from "./scenes/LongestSessions";
 import AlbumStats from "./scenes/AlbumStats";
 import Benchmarks from "./scenes/Benchmarks";
+import MonthlyWrapped from "./scenes/MonthlyWrapped";
+import Streaks from "./scenes/Streaks";
+import OnRepeat from "./scenes/OnRepeat";
+import NowPlaying from "./scenes/NowPlaying";
 import ApiEndpointSetToFronted from "./scenes/Error/ApiEndpointSetToFronted";
 import { useDetectPointerType } from "./services/pointer";
 import { ShortcutsContextProvider } from "./services/shortcuts";
@@ -53,147 +57,190 @@ function App() {
       <ThemeProvider theme={theme}>
         <div className="app">
           <BrowserRouter>
-            <Wrapper />
-            <Message />
-            <PlaylistDialog />
-            <Layout>
-              <Routes>
-                <Route
-                  path="/"
-                  element={
-                    <PrivateRoute>
-                      <Home />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/sessions"
-                  element={
-                    <PrivateRoute>
-                      <LongestSessions />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/all"
-                  element={
-                    <PrivateRoute>
-                      <AllStats />
-                    </PrivateRoute>
-                  }
-                />
-                <Route path="logout" element={<Logout />} />
-                <Route path="login" element={<Login />} />
-                <Route
-                  path="/registrations-disabled"
-                  element={<RegistrationsDisabled />}
-                />
-                <Route
-                  path="/oauth/spotify" // Error page when someone accidentally configures their API_ENDPOINT to point to the frontend instead of the backend
-                  element={<ApiEndpointSetToFronted />}
-                />
-                <Route
-                  path="/top/songs"
-                  element={
-                    <PrivateRoute>
-                      <Songs />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/top/albums"
-                  element={
-                    <PrivateRoute>
-                      <Albums />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/top/artists"
-                  element={
-                    <PrivateRoute>
-                      <Artists />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/collaborative/affinity"
-                  element={
-                    <PrivateRoute>
-                      <Affinity />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/collaborative/top/songs/:mode"
-                  element={
-                    <PrivateRoute>
-                      <CollaborativeSongs />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/collaborative/top/albums/:mode"
-                  element={
-                    <PrivateRoute>
-                      <CollaborativeAlbums />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/collaborative/top/artists/:mode"
-                  element={
-                    <PrivateRoute>
-                      <CollaborativeArtists />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/artist/:id"
-                  element={
-                    <PrivateRoute>
-                      <ArtistStats />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/album/:id"
-                  element={
-                    <PrivateRoute>
-                      <AlbumStats />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/song/:id"
-                  element={
-                    <PrivateRoute>
-                      <TrackStats />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/settings/*"
-                  element={
-                    <PrivateRoute>
-                      <Settings />
-                    </PrivateRoute>
-                  }
-                />
-                <Route
-                  path="/benchmarks"
-                  element={
-                    <PrivateRoute>
-                      <Benchmarks />
-                    </PrivateRoute>
-                  }
-                />
-              </Routes>
-            </Layout>
+            <AppContent />
           </BrowserRouter>
         </div>
       </ThemeProvider>
     </ShortcutsContextProvider>
+  );
+}
+
+function AppContent() {
+  const { pathname } = useLocation();
+
+  // Standalone public page: no auth, no sider/layout chrome.
+  if (pathname === "/now-playing") {
+    return (
+      <Routes>
+        <Route path="/now-playing" element={<NowPlaying />} />
+      </Routes>
+    );
+  }
+
+  return (
+    <>
+      <Wrapper />
+      <Message />
+      <PlaylistDialog />
+      <Layout>
+        <Routes>
+          <Route
+            path="/"
+            element={
+              <PrivateRoute>
+                <Home />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/sessions"
+            element={
+              <PrivateRoute>
+                <LongestSessions />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/all"
+            element={
+              <PrivateRoute>
+                <AllStats />
+              </PrivateRoute>
+            }
+          />
+          <Route path="logout" element={<Logout />} />
+          <Route path="login" element={<Login />} />
+          <Route
+            path="/registrations-disabled"
+            element={<RegistrationsDisabled />}
+          />
+          <Route
+            path="/oauth/spotify" // Error page when someone accidentally configures their API_ENDPOINT to point to the frontend instead of the backend
+            element={<ApiEndpointSetToFronted />}
+          />
+          <Route
+            path="/top/songs"
+            element={
+              <PrivateRoute>
+                <Songs />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/top/albums"
+            element={
+              <PrivateRoute>
+                <Albums />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/top/artists"
+            element={
+              <PrivateRoute>
+                <Artists />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/collaborative/affinity"
+            element={
+              <PrivateRoute>
+                <Affinity />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/collaborative/top/songs/:mode"
+            element={
+              <PrivateRoute>
+                <CollaborativeSongs />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/collaborative/top/albums/:mode"
+            element={
+              <PrivateRoute>
+                <CollaborativeAlbums />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/collaborative/top/artists/:mode"
+            element={
+              <PrivateRoute>
+                <CollaborativeArtists />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/artist/:id"
+            element={
+              <PrivateRoute>
+                <ArtistStats />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/album/:id"
+            element={
+              <PrivateRoute>
+                <AlbumStats />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/song/:id"
+            element={
+              <PrivateRoute>
+                <TrackStats />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/settings/*"
+            element={
+              <PrivateRoute>
+                <Settings />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/benchmarks"
+            element={
+              <PrivateRoute>
+                <Benchmarks />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/wrapped"
+            element={
+              <PrivateRoute>
+                <MonthlyWrapped />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/streaks"
+            element={
+              <PrivateRoute>
+                <Streaks />
+              </PrivateRoute>
+            }
+          />
+          <Route
+            path="/on-repeat"
+            element={
+              <PrivateRoute>
+                <OnRepeat />
+              </PrivateRoute>
+            }
+          />
+        </Routes>
+      </Layout>
+    </>
   );
 }
 

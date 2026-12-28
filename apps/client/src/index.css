@@ -11,8 +11,8 @@ body {
 }
 
 code {
-  font-family: source-code-pro, Menlo, Monaco, Consolas, 'Courier New',
-    monospace;
+  font-family:
+    source-code-pro, Menlo, Monaco, Consolas, "Courier New", monospace;
   font-size: unset;
   font-size: 0.9em;
   padding: 2px;
@@ -34,13 +34,13 @@ h6 {
 }
 
 :root {
-  --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen',
-    'Ubuntu', 'Cantarell', 'Fira Sans', 'Droid Sans', 'Helvetica Neue',
-    sans-serif;
+  --font:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", "Roboto", "Oxygen", "Ubuntu",
+    "Cantarell", "Fira Sans", "Droid Sans", "Helvetica Neue", sans-serif;
   --track-options: 34px;
   --radius: 6px;
   --page-padding: 0 16px 16px 16px;
-  --accent: #FB717B;
+  --accent: #fb717b;
   --header-image-size: 60px;
   --secondary-dark: rgba(255, 255, 255, 0.15);
   --secondary-dark-hover: rgba(255, 255, 255, 0.25);
@@ -70,12 +70,12 @@ h6 {
 
   --input-background-color: var(--secondary-dark);
   --input-background-color-hover: var(--secondary-dark-hover);
- 
+
   --shortcut-background: rgb(96, 96, 96);
 }
 
 .light-vars {
-  --shadow: 5px 5px 8px -2px rgba(0,0,0,0.05);
+  --shadow: 5px 5px 8px -2px rgba(0, 0, 0, 0.05);
   --hardshadow: 5px 6px 40px -5px rgba(0, 0, 0, 0.2);
 
   --primary-tuple: 0, 0, 0;
@@ -100,6 +100,114 @@ h6 {
   --input-background-color-hover: hsl(0, 0%, 75%);
 
   --shortcut-background: rgb(96, 96, 96);
+}
+
+/*
+ * Midnight (Cai's extras): a rich dark variant layered over the upstream
+ * dark theme. Deep indigo-charcoal surfaces with a violet-to-gold gradient
+ * accent; --midnight-accent is set from the dominant colour of the artwork
+ * on the page when one can be extracted (see services/theme.ts), falling
+ * back to violet. Defined after .dark-vars/.light-vars so it wins when the
+ * `midnight-vars` class is present alongside them.
+ */
+.midnight-vars {
+  --midnight-accent-fallback: #a78bfa;
+  --midnight-gold: #e8b15a;
+  --accent: var(--midnight-accent, var(--midnight-accent-fallback));
+
+  --shadow: 5px 5px 18px -4px rgba(0, 0, 0, 0.55);
+  --hardshadow: 3px 3px 40px -5px rgba(124, 92, 246, 0.35);
+  --content-border: 1px solid rgba(167, 139, 250, 0.16);
+
+  --primary-tuple: 244, 241, 255;
+  --primary: rgb(var(--primary-tuple));
+
+  --text-grey: #a49fc0;
+  --border-color: rgba(167, 139, 250, 0.22);
+
+  --hover: #1d1d30;
+  --selected: #2a2444;
+
+  --background: rgba(20, 20, 34, 0.94);
+  --content-background: #0a0a14;
+
+  --text-on-light: rgb(244, 241, 255);
+  --text-on-dark: rgb(244, 241, 255);
+  --code-background: #262640;
+
+  --divider: rgba(167, 139, 250, 0.16);
+
+  --input-background-color: rgba(167, 139, 250, 0.14);
+  --input-background-color-hover: rgba(167, 139, 250, 0.24);
+
+  --shortcut-background: #332d55;
+}
+
+body.midnight-vars {
+  background-color: #08080f;
+  background-image:
+    radial-gradient(
+      900px 500px at 85% -10%,
+      color-mix(in srgb, var(--accent) 22%, transparent),
+      transparent 60%
+    ),
+    radial-gradient(
+      700px 450px at -10% 110%,
+      rgba(232, 177, 90, 0.12),
+      transparent 60%
+    ),
+    linear-gradient(160deg, #0d0b1c 0%, #08080f 55%, #0a0812 100%);
+  background-attachment: fixed;
+  color: var(--primary);
+}
+
+.midnight-vars ::selection {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.midnight-vars :focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Midnight toggle pill (injected by services/theme.ts). */
+.midnight-theme-toggle {
+  position: fixed;
+  right: 14px;
+  bottom: 14px;
+  z-index: 1200;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(167, 139, 250, 0.45);
+  background: rgba(18, 18, 31, 0.88);
+  color: #e9e4ff;
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  opacity: 0.75;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.35);
+  transition:
+    opacity 150ms ease,
+    transform 150ms ease;
+}
+
+.midnight-theme-toggle:hover,
+.midnight-theme-toggle:focus-visible {
+  opacity: 1;
+  transform: translateY(-1px);
+}
+
+.midnight-theme-toggle[aria-pressed="true"] {
+  background-image: linear-gradient(
+    120deg,
+    var(--midnight-accent, #a78bfa),
+    #e8b15a
+  );
+  color: #0b0b14;
+  border-color: transparent;
+  opacity: 0.92;
 }
 
 @media (hover: none) and (pointer: coarse) {

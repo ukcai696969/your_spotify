@@ -1,3 +1,6 @@
+# Upstream images below. For Cai's fork, swap the two image: lines for
+# ghcr.io/ukcai696969/your_spotify_server:latest and
+# ghcr.io/ukcai696969/your_spotify_client:latest (see README "Cai's extras").
 services:
   server:
     image: yooooomi/your_spotify_server
@@ -13,6 +16,13 @@ services:
       CLIENT_ENDPOINT: http://127.0.0.1:3000
       SPOTIFY_PUBLIC: __your_spotify_client_id__
       SPOTIFY_SECRET: __your_spotify_secret__
+      # Cai's extras (optional, all off unless set; see README "Cai's extras"):
+      # DISCORD_WEBHOOK_URL: __your_discord_webhook_url__ # unset = weekly Discord recap disabled
+      # DISCORD_RECAP_DAY: "0" # 0=Sun..6=Sat
+      # DISCORD_RECAP_HOUR: "18"
+      # DISCORD_RECAP_MINUTE: "0"
+      # TIMEZONE: Europe/London # recap/streak timezone
+      # NOW_PLAYING_PUBLIC: "false" # "true" enables the public now-playing page
 
   mongo:
     container_name: mongo

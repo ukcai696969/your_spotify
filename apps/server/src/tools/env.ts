@@ -19,6 +19,25 @@ const validators = {
   MONGO_NO_ADMIN_RIGHTS: z.preprocess(toBoolean, z.boolean().optional()),
   PROMETHEUS_USERNAME: z.string().optional(),
   PROMETHEUS_PASSWORD: z.string().optional(),
+  // Discord weekly recap (fork feature). Unset webhook = recap disabled.
+  DISCORD_WEBHOOK_URL: z.string().url().optional(),
+  // 0 = Sunday ... 6 = Saturday, in the recap user's timezone
+  // (user settings timezone, else TIMEZONE, else Europe/Paris).
+  DISCORD_RECAP_DAY: z.preprocess(
+    toNumber,
+    z.number().int().min(0).max(6).optional(),
+  ),
+  DISCORD_RECAP_HOUR: z.preprocess(
+    toNumber,
+    z.number().int().min(0).max(23).optional(),
+  ),
+  DISCORD_RECAP_MINUTE: z.preprocess(
+    toNumber,
+    z.number().int().min(0).max(59).optional(),
+  ),
+  // Public now-playing endpoint (fork feature). Off unless explicitly true;
+  // a valid per-user public token (?token=...) also unlocks it for that user.
+  NOW_PLAYING_PUBLIC: z.preprocess(toBoolean, z.boolean().optional()),
 } as const;
 
 const validatedEnv: Record<string, any> = {};

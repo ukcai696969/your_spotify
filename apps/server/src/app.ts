@@ -9,9 +9,12 @@ import morgan from "morgan";
 import { router as indexRouter } from "./routes";
 import { router as albumRouter } from "./routes/album";
 import { router as artistRouter } from "./routes/artist";
+import { router as discordRecapRouter } from "./routes/discordRecap";
 import { router as globalRouter } from "./routes/global";
 import { router as importRouter } from "./routes/importer";
+import { router as insightsRouter } from "./routes/insights";
 import { router as metricsRouter } from "./routes/metrics";
+import { router as nowPlayingRouter } from "./routes/nowPlaying";
 import { router as oauthRouter } from "./routes/oauth";
 import { router as searchRouter } from "./routes/search";
 import { router as spotifyRouter } from "./routes/spotify";
@@ -35,6 +38,8 @@ if (corsValue?.[0] === ALLOW_ALL_CORS) {
 // Mask certain query params in logs
 const maskedSearchParams: Record<string, Set<string>> = {
   "/oauth/spotify/callback": new Set(["code"]),
+  "/public/now-playing": new Set(["token"]),
+  "/now-playing": new Set(["token"]),
 };
 
 morgan.token<IncomingMessage & { originalUrl?: string }>("url", (req) => {
@@ -94,6 +99,12 @@ app.use(express.json());
 app.use("/", indexRouter);
 app.use("/oauth", oauthRouter);
 app.use("/spotify", spotifyRouter);
+app.use("/spotify", insightsRouter);
+// Root aliases (/streaks, /on-repeat, /now-playing, ...) for convenience.
+app.use("/", insightsRouter);
+app.use("/discord-recap", discordRecapRouter);
+app.use("/public", nowPlayingRouter);
+app.use("/", nowPlayingRouter);
 app.use("/global", globalRouter);
 app.use("/artist", artistRouter);
 app.use("/album", albumRouter);

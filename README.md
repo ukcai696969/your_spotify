@@ -19,6 +19,7 @@ It's composed of a web server which polls the Spotify API every now and then and
   - [Installing locally](#installing-locally-not-recommended)
   - [Environment](#environment)
   - [Advanced CORS settings](#advanced-cors-settings)
+- [Cai's extras](#cais-extras)
 - [Creating the Spotify application](#creating-the-spotify-application)
 - [Importing past history](#importing-past-history)
   - [Supported import methods](#supported-import-methods)
@@ -108,6 +109,98 @@ You can follow the instructions [here](https://github.com/Yooooomi/your_spotify/
 
 If your use case requires the backend to be used from multiple frontend origins, you can manually adjust the `CORS` variable.
 For example, a value of `origin1,origin2` will allow `origin1` and `origin2`.
+
+# Cai's extras
+
+This fork (`feature/cai-extras`) adds the following on top of upstream
+YourSpotify. Everything optional is **off unless configured**; no extra
+environment variable is required for the app to run as before.
+
+## Features
+
+- **Discord weekly recap** — a weekly summary of your listening (top
+  tracks/artists, listening time, streaks) posted to a Discord channel via
+  webhook. Disabled entirely when `DISCORD_WEBHOOK_URL` is unset.
+- **Monthly Wrapped** — a Wrapped-style recap page for each calendar month,
+  generated from your tracked history.
+- **Streaks & listening calendar** — current/longest daily listening streaks
+  and a calendar heatmap of how much you listened each day.
+- **On repeat / forgotten** — tracks you have had on repeat recently, plus
+  old favourites you have not played in a long time. The forgotten list can
+  be saved back to Spotify as a **rediscover playlist** (creating it may ask
+  you to re-authorise Spotify so the app can modify playlists).
+- **Now-playing public page** — an opt-in public page showing what is
+  currently playing, for sharing without giving anyone an account. It is
+  **off by default** and only served when `NOW_PLAYING_PUBLIC` is set to
+  `true`; anyone with the link can then see the current track, so only
+  enable it if you are happy with that.
+- **Midnight theme** — a rich dark theme variant (deep indigo surfaces,
+  violet-to-gold gradient accents; the accent colour is derived from the
+  album artwork on the page when possible). Toggle it with the **Midnight**
+  pill at the bottom-right of the web app. The choice is remembered in your
+  browser and layers over your existing light/dark/follow setting, so
+  turning Midnight off returns to exactly that setting.
+
+## Extra environment variables (server)
+
+| Key | Default value (if any) | Description |
+| :--- | :--- | :--- |
+| `DISCORD_WEBHOOK_URL` | _not defined_ | Discord channel webhook URL for the weekly recap. **Unset = recap disabled.** Treat it as a secret; never commit a real one. |
+| `DISCORD_RECAP_DAY` / `DISCORD_RECAP_HOUR` / `DISCORD_RECAP_MINUTE` | `1` / `9` / `0` | When the weekly recap is sent (day 0=Sun..6=Sat, in your timezone; default Mondays 09:00). Only used when `DISCORD_WEBHOOK_URL` is set. |
+| `TIMEZONE` | `Europe/Paris` | Timezone for recap/streak days. Set `Europe/London` in the UK (or set your timezone in app settings). |
+| `NOW_PLAYING_PUBLIC` | `false` | Set to `true` to enable the public now-playing page. Anything else (or unset) keeps it disabled. |
+
+## Deploying this fork (spotify.ukcai.uk)
+
+Pushes to `feature/cai-extras` (or a manual run of the
+**Docker publish (Cai's fork)** GitHub Actions workflow) build
+`Dockerfile.server.production` / `Dockerfile.client.production` and publish:
+
+- `ghcr.io/ukcai696969/your_spotify_server:latest` and `:feature-cai-extras`
+- `ghcr.io/ukcai696969/your_spotify_client:latest` and `:feature-cai-extras`
+
+> After the first publish, make both GHCR packages public (GitHub profile →
+> Packages → each package → Package settings → Change visibility), unless
+> the deployment host logs in to GHCR before pulling.
+
+To run this fork instead of upstream, swap **only the two `image:` lines**
+in your existing `docker-compose` file (Mongo and your volumes stay as they
+are), and point the endpoints at the public site with the API served under
+`/api`:
+
+```yml
+services:
+  server:
+    image: ghcr.io/ukcai696969/your_spotify_server:latest
+    # ...existing ports/links/depends_on unchanged...
+    environment:
+      API_ENDPOINT: https://spotify.ukcai.uk/api
+      CLIENT_ENDPOINT: https://spotify.ukcai.uk
+      SPOTIFY_PUBLIC: __your_spotify_client_id__
+      SPOTIFY_SECRET: __your_spotify_secret__
+      TIMEZONE: Europe/London
+      # Optional Cai's extras (delete or leave unset to keep them off):
+      # DISCORD_WEBHOOK_URL: __your_discord_webhook_url__
+      # DISCORD_RECAP_DAY: "0" # 0=Sun..6=Sat
+      # DISCORD_RECAP_HOUR: "18"
+      # DISCORD_RECAP_MINUTE: "0"
+      # TIMEZONE: Europe/London # recap/streak timezone
+      # NOW_PLAYING_PUBLIC: "false"
+
+  web:
+    image: ghcr.io/ukcai696969/your_spotify_client:latest
+    # ...existing ports unchanged...
+    environment:
+      API_ENDPOINT: https://spotify.ukcai.uk/api
+```
+
+Pin `:feature-cai-extras` instead of `:latest` on both images if you want
+exactly the branch build. Your reverse proxy should route
+`https://spotify.ukcai.uk/` to the `web` service and
+`https://spotify.ukcai.uk/api/` to the `server` service (stripping the
+`/api` prefix before it reaches the server), and the Spotify application's
+redirect URI must then be
+`https://spotify.ukcai.uk/api/oauth/spotify/callback`.
 
 # Creating the Spotify Application
 
