@@ -17,9 +17,9 @@
 }
 
 .more {
-  color: green;
+  color: var(--positive, green);
 }
 
 .less {
-  color: red;
+  color: var(--negative, red);
 }

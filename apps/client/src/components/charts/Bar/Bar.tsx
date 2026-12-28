@@ -29,10 +29,19 @@ export default function Bar({
         <XAxis
           dataKey="x"
           tickFormatter={xFormat}
-          tick={customXTick}
+          tick={customXTick ?? { fill: "var(--text-grey)" }}
+          axisLine={{ stroke: "var(--divider)" }}
+          tickLine={{ stroke: "var(--divider)" }}
           style={{ fontWeight: "bold" }}
         />
-        <YAxis dataKey="y" tickFormatter={yFormat} width="auto" />
+        <YAxis
+          dataKey="y"
+          tickFormatter={yFormat}
+          width="auto"
+          tick={{ fill: "var(--text-grey)" }}
+          axisLine={{ stroke: "var(--divider)" }}
+          tickLine={{ stroke: "var(--divider)" }}
+        />
         <RBar dataKey="y" fill="var(--primary)" />
         <Tooltip
           wrapperStyle={{ zIndex: 10 }}

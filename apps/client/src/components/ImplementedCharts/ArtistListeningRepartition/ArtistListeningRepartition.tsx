@@ -7,6 +7,7 @@ import {
   Tooltip as ReTooltip,
   Area,
 } from "recharts";
+
 import { api } from "../../../services/apis/api";
 import { getColor } from "../../../services/colors";
 import { useAPI } from "../../../services/hooks/hooks";
@@ -110,9 +111,18 @@ export default function ArtistListeningRepartition({
           <XAxis
             dataKey="x"
             tickFormatter={formatX}
+            tick={{ fill: "var(--text-grey)" }}
+            axisLine={{ stroke: "var(--divider)" }}
+            tickLine={{ stroke: "var(--divider)" }}
             style={{ fontWeight: "bold" }}
           />
-          <YAxis domain={[0, 1]} tickFormatter={formatYAxis} />
+          <YAxis
+            domain={[0, 1]}
+            tickFormatter={formatYAxis}
+            tick={{ fill: "var(--text-grey)" }}
+            axisLine={{ stroke: "var(--divider)" }}
+            tickLine={{ stroke: "var(--divider)" }}
+          />
           <ReTooltip
             content={
               <Tooltip

@@ -38,7 +38,7 @@ export interface SpotifyCurrentlyPlaying {
 export class SpotifyAPI {
   constructor(private readonly userId: string) {}
 
-  private async checkToken() {
+  private async checkToken(forceRefresh = false) {
     const user = await getUserFromField(
       "_id",
       new Types.ObjectId(this.userId),
@@ -51,16 +51,37 @@ export class SpotifyAPI {
     if (!user.spotifyId) {
       throw new Error("User has no spotify id");
     }
-    // Refresh the token if it expires in less than two minutes (1000ms * 120)
-    if (Date.now() > user.expiresIn - 1000 * 120) {
+    // Refresh the token if it expires in less than two minutes (1000ms * 120),
+    // or when forced after a 401 (revoked/rotated token whose stored expiry
+    // still looks valid — previously that 401 repeated every poll forever).
+    if (forceRefresh || Date.now() > user.expiresIn - 1000 * 120) {
       const token = user.refreshToken;
       if (!token) {
+        logger.error(
+          `Spotify token refresh impossible for ${user.username}: no refresh token stored, user must log in again`,
+        );
         throw new Error("User has no refresh token");
       }
-      const infos = await spotifyProvider.refresh(token);
+      let infos;
+      try {
+        infos = await spotifyProvider.refresh(token);
+      } catch (error) {
+        const detail =
+          error instanceof HttpError
+            ? `HTTP ${error.status}: ${error.body.slice(0, 200)}`
+            : error instanceof Error
+              ? error.message
+              : String(error);
+        logger.error(
+          `Spotify token refresh FAILED for ${user.username} (${detail}). If this is invalid_grant, the refresh token is dead and the user must log in again; polling will keep failing until then.`,
+        );
+        throw error;
+      }
 
       await storeInUser("_id", user._id, infos);
-      logger.info(`Refreshed token for ${user.username}`);
+      logger.info(
+        `Refreshed token for ${user.username}${infos.refreshToken ? " (refresh token rotated)" : ""}`,
+      );
       access = infos.accessToken;
     }
     if (access) {
@@ -70,19 +91,42 @@ export class SpotifyAPI {
     }
   }
 
-  public async raw(url: string) {
+  /**
+   * Run a request with a valid token; on a 401 force one refresh and retry
+   * exactly once. A second 401 is a real auth/scope problem and propagates.
+   */
+  private async withAuthRetry<T>(
+    fn: (client: Awaited<ReturnType<SpotifyAPI["checkToken"]>>) => Promise<T>,
+  ): Promise<T> {
     const client = await this.checkToken();
-    return client.get(url);
+    try {
+      return await fn(client);
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 401) {
+        logger.warn(
+          "Spotify returned 401 with a token that looked valid; forcing one refresh and retrying",
+        );
+        const refreshedClient = await this.checkToken(true);
+        return fn(refreshedClient);
+      }
+      throw error;
+    }
+  }
+
+  public async raw(url: string) {
+    return this.withAuthRetry((client) => client.get(url));
   }
 
   public async playTrack(trackUri: string) {
-    const client = await this.checkToken();
-    return client.put("/me/player/play", { data: { uris: [trackUri] } });
+    return this.withAuthRetry((client) =>
+      client.put("/me/player/play", { data: { uris: [trackUri] } }),
+    );
   }
 
   public async me() {
-    const client = await this.checkToken();
-    const res = await client.get("/me", { priority: "high" });
+    const res = await this.withAuthRetry((client) =>
+      client.get("/me", { priority: "high" }),
+    );
     return res.data as SpotifyMe;
   }
 
@@ -144,10 +188,11 @@ export class SpotifyAPI {
    * Returns null when Spotify reports nothing playing (204).
    */
   public async currentlyPlaying(): Promise<SpotifyCurrentlyPlaying | null> {
-    const client = await this.checkToken();
-    const res = await client.get<SpotifyCurrentlyPlaying | undefined>(
-      "/me/player/currently-playing",
-      { priority: "high" },
+    const res = await this.withAuthRetry((client) =>
+      client.get<SpotifyCurrentlyPlaying | undefined>(
+        "/me/player/currently-playing",
+        { priority: "high" },
+      ),
     );
     if (res.status === 204 || !res.data) {
       return null;

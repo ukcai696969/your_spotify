@@ -26,6 +26,7 @@ import {
   getCollaborativeBestArtists,
   getCollaborativeBestSongs,
 } from "../database/queries/collaborative";
+import { refreshUser } from "../spotify/looper";
 import { DateFormatter, intervalToDisplay } from "../tools/date";
 import { logger } from "../tools/logger";
 import {
@@ -40,6 +41,20 @@ import { SpotifyRequest, LoggedRequest, Timesplit } from "../tools/types";
 import { toDate, toNumber } from "../tools/zod";
 
 export const router = Router();
+
+// Manual refresh (fork feature): fetch the latest 50 plays with no cursor,
+// ignoring lastTimestamp. Dedup makes it safe to call anytime; this is the
+// recovery action if plays ever look missing again.
+router.post("/refresh", logged, async (req, res) => {
+  const { user } = req as LoggedRequest;
+  try {
+    const summary = await refreshUser(user, { ignoreCursor: true });
+    res.status(200).send(summary);
+  } catch (e) {
+    logger.error("Manual refresh failed", e);
+    res.status(500).send({ error: "refresh failed" });
+  }
+});
 
 const playSchema = z.object({ id: z.string() });
 

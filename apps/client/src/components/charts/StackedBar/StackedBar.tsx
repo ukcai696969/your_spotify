@@ -8,6 +8,7 @@ import {
   ResponsiveContainer,
 } from "recharts";
 import { ContentType } from "recharts/types/component/Tooltip";
+
 import { getColor } from "../../../services/colors";
 
 export interface StackedBarProps {
@@ -38,10 +39,18 @@ export default function Bar({
         <XAxis
           dataKey="x"
           tickFormatter={xFormat}
-          tick={customXTick}
+          tick={customXTick ?? { fill: "var(--text-grey)" }}
+          axisLine={{ stroke: "var(--divider)" }}
+          tickLine={{ stroke: "var(--divider)" }}
           style={{ fontWeight: "bold" }}
         />
-        <YAxis tickFormatter={yFormat} width="auto" />
+        <YAxis
+          tickFormatter={yFormat}
+          width="auto"
+          tick={{ fill: "var(--text-grey)" }}
+          axisLine={{ stroke: "var(--divider)" }}
+          tickLine={{ stroke: "var(--divider)" }}
+        />
         {Array.from(allKeys).map((k, index) => (
           <RBar key={k} stackId="only" dataKey={k} fill={getColor(index)} />
         ))}

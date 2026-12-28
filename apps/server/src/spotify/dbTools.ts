@@ -82,49 +82,113 @@ export const getTracksAlbumsArtists = async (
   userId: string,
   spotifyTracks: SpotifyTrack[],
 ) => {
-  const ids = spotifyTracks.map((track) => track.id);
+  const ids = [
+    ...new Set(spotifyTracks.map((track) => track.id).filter(Boolean)),
+  ];
   const storedTracks: Track[] = await TrackModel.find({ id: { $in: ids } });
-  const missingTrackIds = ids.filter(
-    (id) =>
-      !storedTracks.find((stored) => stored.id.toString() === id.toString()),
-  );
+  const storedTrackIds = new Set(storedTracks.map((stored) => stored.id));
+  const missingTrackIds = ids.filter((id) => !storedTrackIds.has(id));
 
-  if (missingTrackIds.length === 0) {
-    logger.info("No missing tracks, passing...");
-    return { tracks: [], albums: [], artists: [] };
+  let tracks: Track[] = [];
+  if (missingTrackIds.length > 0) {
+    tracks = (await getTracksAndRelatedAlbumArtists(userId, missingTrackIds))
+      .tracks;
+    // getTracks swallows per-track Spotify errors (404/429/token), so a
+    // shortfall here means those plays will be stored without a track
+    // document and history queries that $unwind the track will hide them.
+    // Say so loudly; the 2h poll overlap retries the fetch next poll.
+    const fetchedIds = new Set(tracks.map((track) => track.id));
+    const unfetched = missingTrackIds.filter((id) => !fetchedIds.has(id));
+    if (unfetched.length > 0) {
+      logger.error(
+        `Failed to fetch ${unfetched.length} track(s) from Spotify, plays referencing them may be hidden until a later poll backfills them: ${unfetched.join(", ")}`,
+      );
+    }
   }
 
-  const {
-    tracks,
-    artists: relatedArtists,
-    albums: relatedAlbums,
-  } = await getTracksAndRelatedAlbumArtists(userId, missingTrackIds);
+  // Related albums/artists are derived from stored tracks too, not only
+  // newly fetched ones. Previously, if an earlier iteration stored the
+  // tracks but failed before the albums/artists, every later poll took the
+  // "no missing tracks" early return and the album/artist documents were
+  // never backfilled.
+  const relatedAlbums = [
+    ...new Set(
+      [...storedTracks, ...tracks].map((track) => track.album).filter(Boolean),
+    ),
+  ];
+  const relatedArtists = [
+    ...new Set([...storedTracks, ...tracks].flatMap((track) => track.artists)),
+  ];
 
   const storedAlbums: Album[] = await AlbumModel.find({
     id: { $in: relatedAlbums },
   });
+  const storedAlbumIds = new Set(storedAlbums.map((alb) => alb.id));
   const missingAlbumIds = relatedAlbums.filter(
-    (alb) =>
-      !storedAlbums.find((salb) => salb.id.toString() === alb.toString()),
+    (alb) => !storedAlbumIds.has(alb),
   );
 
   const storedArtists: Artist[] = await ArtistModel.find({
     id: { $in: relatedArtists },
   });
+  const storedArtistIds = new Set(storedArtists.map((art) => art.id));
   const missingArtistIds = relatedArtists.filter(
-    (alb) =>
-      !storedArtists.find((salb) => salb.id.toString() === alb.toString()),
+    (art) => !storedArtistIds.has(art),
   );
 
   const albums =
     missingAlbumIds.length > 0 ? await getAlbums(userId, missingAlbumIds) : [];
+  if (albums.length < missingAlbumIds.length) {
+    logger.error(
+      `Failed to fetch ${missingAlbumIds.length - albums.length} album(s) from Spotify; will retry on a later poll`,
+    );
+  }
   const artists =
     missingArtistIds.length > 0
       ? await getArtists(userId, missingArtistIds)
       : [];
+  if (artists.length < missingArtistIds.length) {
+    logger.error(
+      `Failed to fetch ${missingArtistIds.length - artists.length} artist(s) from Spotify; will retry on a later poll`,
+    );
+  }
 
   return { tracks, albums, artists };
 };
+
+const isDuplicateKeyError = (error: unknown) =>
+  typeof error === "object" &&
+  error !== null &&
+  (error as { code?: number }).code === 11000;
+
+/**
+ * Insert documents one by one, tolerating duplicate-key errors. `id` is
+ * unique on tracks/albums/artists, and a document can legitimately already
+ * exist by store time (importer or another poll stored it after our
+ * missing-check). Model.create(array) would throw on that one duplicate,
+ * abort the rest of the batch, and — before the try/finally in
+ * storeIterationOfLoop — leak the write lock and stall ingestion forever.
+ */
+async function createIgnoringDuplicates<T extends { id: string }>(
+  model: { create: (doc: T) => Promise<unknown> },
+  docs: T[] | undefined,
+  label: string,
+) {
+  if (!docs || docs.length === 0) {
+    return;
+  }
+  for (const doc of uniqBy(docs, (item) => item.id)) {
+    try {
+      await model.create(doc);
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        logger.debug(`${label} ${doc.id} already stored, skipping`);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
 
 export async function storeTrackAlbumArtist({
   tracks,
@@ -135,15 +199,9 @@ export async function storeTrackAlbumArtist({
   albums?: Album[];
   artists?: Artist[];
 }) {
-  if (tracks) {
-    await TrackModel.create(uniqBy(tracks, (item) => item.id));
-  }
-  if (albums) {
-    await AlbumModel.create(uniqBy(albums, (item) => item.id));
-  }
-  if (artists) {
-    await ArtistModel.create(uniqBy(artists, (item) => item.id));
-  }
+  await createIgnoringDuplicates(TrackModel, tracks, "Track");
+  await createIgnoringDuplicates(AlbumModel, albums, "Album");
+  await createIgnoringDuplicates(ArtistModel, artists, "Artist");
 }
 
 export async function storeIterationOfLoop(
@@ -155,23 +213,30 @@ export async function storeIterationOfLoop(
   infos: Omit<Infos, "owner">[],
 ) {
   await longWriteDbLock.lock();
+  try {
+    await storeTrackAlbumArtist({ tracks, albums, artists });
 
-  await storeTrackAlbumArtist({ tracks, albums, artists });
+    await addTrackIdsToUser(userId, infos);
 
-  await addTrackIdsToUser(userId, infos);
+    // Advance the cursor only after the plays are stored. If anything above
+    // throws, lastTimestamp stays put and the next poll re-fetches the same
+    // window; dedup drops whatever did get stored.
+    await storeInUser("_id", new mongoose.Types.ObjectId(userId), {
+      lastTimestamp: iterationTimestamp,
+    });
 
-  await storeInUser("_id", new mongoose.Types.ObjectId(userId), {
-    lastTimestamp: iterationTimestamp,
-  });
+    const min = minOfArray(infos, (item) => item.played_at.getTime());
 
-  const min = minOfArray(infos, (item) => item.played_at.getTime());
-
-  if (min) {
-    const minInfo = infos[min.minIndex]?.played_at;
-    if (minInfo) {
-      await storeFirstListenedAtIfLess(userId, minInfo);
+    if (min) {
+      const minInfo = infos[min.minIndex]?.played_at;
+      if (minInfo) {
+        await storeFirstListenedAtIfLess(userId, minInfo);
+      }
     }
+  } finally {
+    // Without this, one failed store leaked the lock: every later
+    // storeIterationOfLoop waited on lock() forever and ingestion silently
+    // stopped while polling logs carried on.
+    longWriteDbLock.unlock();
   }
-
-  longWriteDbLock.unlock();
 }

@@ -4,7 +4,7 @@ import { z } from "zod";
 
 import {
   addTrackIdsToUser,
-  getCloseTrackId,
+  getCloseTrackIds,
   storeFirstListenedAtIfLess,
 } from "../../database";
 import { setImporterStateCurrent } from "../../database/queries/importer";
@@ -73,19 +73,24 @@ export class PrivacyImporter implements HistoryImporter<"privacy"> {
     );
     await storeTrackAlbumArtist({ tracks, albums, artists });
     const finalInfos: Omit<Infos, "owner">[] = [];
+    // One batched dedup query for the whole batch instead of one
+    // getCloseTrackId query per item.
+    const duplicates = await getCloseTrackIds(
+      this.userId.toString(),
+      items.map((item) => ({
+        trackId: item.track.id,
+        date: new Date(`${item.played_at}Z`),
+      })),
+      60,
+    );
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i]!;
       const date = new Date(`${item.played_at}Z`);
-      const duplicate = await getCloseTrackId(
-        this.userId.toString(),
-        item.track.id,
-        date,
-        60,
-      );
+      const duplicate = duplicates[i];
       const currentImportDuplicate = finalInfos.find(
         (e) => Math.abs(e.played_at.getTime() - date.getTime()) <= 60 * 1000,
       );
-      if (duplicate.length > 0 || currentImportDuplicate) {
+      if (duplicate || currentImportDuplicate) {
         logger.info(
           `${item.track.name} - ${item.track.artists[0]?.name} was duplicate`,
         );
@@ -192,7 +197,8 @@ export class PrivacyImporter implements HistoryImporter<"privacy"> {
       if (content.msPlayed < 30 * 1000) {
         // If track was played for less than 30 seconds
         logger.info(
-          `Track ${content.trackName} - ${content.artistName
+          `Track ${content.trackName} - ${
+            content.artistName
           } was passed, only listened for ${Math.floor(
             content.msPlayed / 1000,
           )} seconds`,

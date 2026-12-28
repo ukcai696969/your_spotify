@@ -11,7 +11,7 @@ export interface Provider {
   ): Promise<{ accessToken: string; refreshToken?: string; expiresIn: number }>;
   refresh(
     refreshToken: string,
-  ): Promise<{ accessToken: string; expiresIn: number }>;
+  ): Promise<{ accessToken: string; refreshToken?: string; expiresIn: number }>;
   getHttpClient(accessToken: string): QueuedHttpClient;
 }
 
@@ -46,11 +46,16 @@ export class Spotify implements Provider {
           grant_type: "authorization_code",
           code,
           redirect_uri: this.redirectUri,
-          client_id: this.clientId,
-          client_secret: this.clientSecret,
           state,
         },
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          // Same Basic auth as refresh(); previously client_secret was sent
+          // as a query parameter, i.e. in the URL.
+          Authorization: `Basic ${Buffer.from(
+            `${this.clientId}:${this.clientSecret}`,
+          ).toString("base64")}`,
+        },
       },
     );
 
@@ -77,6 +82,12 @@ export class Spotify implements Provider {
 
     return {
       accessToken: data.access_token as string,
+      // Spotify may rotate the refresh token on refresh and return a new
+      // one; discarding it leaves the old (eventually invalid) token stored
+      // and refresh starts failing permanently with invalid_grant.
+      ...(data.refresh_token
+        ? { refreshToken: data.refresh_token as string }
+        : {}),
       expiresIn: Date.now() + data.expires_in * 1000,
     };
   }

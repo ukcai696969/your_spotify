@@ -67,15 +67,16 @@ export const storeFirstListenedAtIfLess = async (
   userId: string,
   playedAt: Date,
 ) => {
-  const id = new Types.ObjectId(userId);
-  const user = await getUserFromField("_id", id, false);
-  if (
-    user &&
-    (!user.firstListenedAt ||
-      playedAt.getTime() < user.firstListenedAt.getTime())
-  ) {
-    await storeInUser("_id", id, { firstListenedAt: playedAt });
-  }
+  // One conditional update instead of read-then-write (called per
+  // import/poll batch). `firstListenedAt: null` also matches a missing
+  // field, mirroring the old `!user.firstListenedAt` check.
+  await UserModel.findOneAndUpdate(
+    {
+      _id: new Types.ObjectId(userId),
+      $or: [{ firstListenedAt: null }, { firstListenedAt: { $gt: playedAt } }],
+    },
+    { $set: { firstListenedAt: playedAt } },
+  );
 };
 
 export const changeSetting = <F extends keyof User>(
@@ -129,6 +130,48 @@ export const getCloseTrackId = async (
     id: trackId,
     played_at: { $gt: startDate, $lt: endDate },
   });
+};
+
+/**
+ * Batched version of getCloseTrackId for a whole batch of candidate
+ * plays: one query instead of one per item (importers, and the poller
+ * could adopt it too). Returns, per input item, whether a stored play
+ * of the same track exists strictly within +/- secondsPlusMinus,
+ * exactly as getCloseTrackId's $gt/$lt window decides.
+ */
+export const getCloseTrackIds = async (
+  userId: string,
+  items: { trackId: string; date: Date }[],
+  secondsPlusMinus: number,
+): Promise<boolean[]> => {
+  if (items.length === 0) {
+    return [];
+  }
+  const windowMs = secondsPlusMinus * 1000;
+  const times = items.map((item) => item.date.getTime());
+  const existing = await InfosModel.find({
+    owner: new Types.ObjectId(userId),
+    id: { $in: [...new Set(items.map((item) => item.trackId))] },
+    played_at: {
+      $gt: new Date(Math.min(...times) - windowMs),
+      $lt: new Date(Math.max(...times) + windowMs),
+    },
+  })
+    .select("id played_at")
+    .lean();
+  const byTrack = new Map<string, number[]>();
+  for (const info of existing) {
+    const list = byTrack.get(info.id) ?? [];
+    list.push(new Date(info.played_at).getTime());
+    byTrack.set(info.id, list);
+  }
+  return items.map((item) =>
+    (byTrack.get(item.trackId) ?? []).some(
+      (playedAt) =>
+        playedAt > item.date.getTime() - windowMs &&
+        playedAt < item.date.getTime() + windowMs,
+    ),
+  );
 };
 
 export const getUserInfoCount = async (userId: string) => {
@@ -215,17 +258,61 @@ export const getSongs = async (
   offset: number,
   number: number,
   inter?: { start: Date; end: Date },
-) =>
-  InfosModel.aggregate([
-    {
-      $match: {
-        owner: new Types.ObjectId(userId),
-        ...(inter
-          ? { played_at: { $gt: inter.start, $lt: inter.end } }
-          : undefined),
-        blacklistedBy: { $exists: 0 },
-      },
-    },
+) => {
+  const match = {
+    owner: new Types.ObjectId(userId),
+    ...(inter ? { played_at: { $gt: inter.start, $lt: inter.end } } : {}),
+    blacklistedBy: { $exists: false },
+  };
+  // The old pipeline $lookup+$unwind-ed the track for EVERY matching
+  // play before $skip/$limit, so e.g. now-playing's getSongs(0, 1)
+  // joined the whole history. Instead, walk newest-first in batches
+  // (served by the owner+played_at index) collecting the first
+  // offset+number plays whose track document exists -- exactly the
+  // rows the $unwind would have kept -- then run the same join
+  // pipeline over just those. Orphan plays (missing track) are
+  // skipped and backfilled from older plays, as before.
+  const wanted = offset + number;
+  const chosenIds: Types.ObjectId[] = [];
+  const batchSize = Math.max(wanted, 50);
+  let cursor = 0;
+  while (chosenIds.length < wanted) {
+    const batch = await InfosModel.find(match)
+      .sort({ played_at: -1 })
+      .skip(cursor)
+      .limit(batchSize)
+      .select("id")
+      .lean();
+    if (batch.length === 0) {
+      break;
+    }
+    cursor += batch.length;
+    const presentTracks = new Set(
+      (
+        await TrackModel.find({
+          id: { $in: [...new Set(batch.map((info) => info.id))] },
+        })
+          .select("id")
+          .lean()
+      ).map((track) => track.id),
+    );
+    for (const info of batch) {
+      if (chosenIds.length >= wanted) {
+        break;
+      }
+      if (presentTracks.has(info.id)) {
+        chosenIds.push(info._id);
+      }
+    }
+    if (batch.length < batchSize) {
+      break;
+    }
+  }
+  if (chosenIds.length === 0) {
+    return [];
+  }
+  return InfosModel.aggregate([
+    { $match: { _id: { $in: chosenIds } } },
     { $sort: { played_at: -1 } },
     {
       $lookup: {
@@ -258,6 +345,7 @@ export const getSongs = async (
       },
     },
   ]);
+};
 
 export const getUserCount = () => UserModel.countDocuments();
 export const getUser = (nb: number) =>

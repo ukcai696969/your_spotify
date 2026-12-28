@@ -194,7 +194,11 @@ export default function Streaks() {
       const key = dayKey(date);
       out.push({ key, count: data.perDay.get(key) ?? 0, future: date > today });
     }
-    return out.map((c) => ({ ...c, color: cellColor(c.count, max) }));
+    return out.map((c) => ({
+      ...c,
+      color: cellColor(c.count, max),
+      title: `${formatDate(`${c.key}T12:00:00`)}: ${c.count} ${c.count === 1 ? "play" : "plays"}`,
+    }));
   }, [data]);
 
   const activeDays = data
@@ -270,7 +274,7 @@ export default function Streaks() {
                           style={
                             cell.color ? { background: cell.color } : undefined
                           }
-                          title={`${formatDate(`${cell.key}T12:00:00`)}: ${cell.count} ${cell.count === 1 ? "play" : "plays"}`}
+                          title={cell.title}
                         />
                       ))}
                     </div>

@@ -1,6 +1,11 @@
 import { MongoServerSelectionError } from "mongodb";
 
-import { getCloseTrackId, getUser, getUserCount } from "../database";
+import {
+  getCloseTrackId,
+  getUser,
+  getUserCount,
+  storeInUser,
+} from "../database";
 import { Infos } from "../database/schemas/info";
 import { RecentlyPlayedTrack } from "../database/schemas/track";
 import { User } from "../database/schemas/user";
@@ -8,55 +13,229 @@ import { HttpError } from "../tools/apis/queueHttpClient";
 import { SpotifyAPI } from "../tools/apis/spotifyApi";
 import { getWithDefault } from "../tools/env";
 import { logger } from "../tools/logger";
-import { retryPromise, wait } from "../tools/misc";
+import { wait } from "../tools/misc";
 import { getTracksAlbumsArtists, storeIterationOfLoop } from "./dbTools";
 
-const RETRY = 10;
+// In-loop retries are only for transient failures (network / Spotify 5xx).
+// The next poll (POLL_INTERVAL_SECONDS, default 60s) is the real retry, so
+// retrying 10 times with 30s waits here just stalls every other user for
+// ~5 minutes and delays ingestion. 4xx responses (bad cursor, dead token,
+// missing scope) will not fix themselves within seconds, so fail fast and
+// let the log say why. 429 is already retried inside the HTTP queue.
+const MAX_ATTEMPTS = 3;
+const RETRY_WAIT_MS = 10 * 1000;
+// Spotify's recently-played endpoint only ever exposes the 50 most recent
+// plays; `next` (a `before` cursor) returns nothing beyond that. Cap pages
+// anyway so a repeating `next` URL can never spin this loop forever.
+const MAX_PAGES = 5;
+// Overlap window: re-fetch plays from 2h before the last successful poll
+// and let dedup drop the ones already stored. This covers tracks that were
+// still playing (or slow to appear in recently-played) at the last poll.
+const OVERLAP_MS = 1000 * 60 * 60 * 2;
 
-const loop = async (user: User) => {
+export interface RefreshSummary {
+  /** Items Spotify returned (after any cursor fallback filtering). */
+  returned: number;
+  /** New play records stored. */
+  stored: number;
+  /** Returned items dropped because an identical play was already stored. */
+  duplicates: number;
+  /** Stored plays flagged blacklistedBy: "artist". */
+  blacklisted: number;
+  /** Returned items skipped (no track id / no primary artist / in-batch dup). */
+  skipped: number;
+}
+
+const isRetryable = (error: unknown) => {
+  if (error instanceof HttpError) {
+    return error.status === 408 || error.status === 429 || error.status >= 500;
+  }
+  return true;
+};
+
+const fetchPage = async (api: SpotifyAPI, url: string, username: string) => {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const { data } = await api.raw(url);
+      if (!data || !Array.isArray(data.items)) {
+        throw new Error(
+          `Unexpected recently-played response shape: ${JSON.stringify(data)?.slice(0, 200)}`,
+        );
+      }
+      return data as { items: RecentlyPlayedTrack[]; next: string | null };
+    } catch (error) {
+      lastError = error;
+      const status = error instanceof HttpError ? ` HTTP ${error.status}` : "";
+      if (!isRetryable(error) || attempt === MAX_ATTEMPTS) {
+        logger.error(
+          `[${username}]: recently-played fetch failed${status} after ${attempt} attempt(s)`,
+          error instanceof Error ? error.message : error,
+        );
+        throw error;
+      }
+      logger.warn(
+        `[${username}]: recently-played fetch failed${status} (attempt ${attempt}/${MAX_ATTEMPTS}), retrying in ${RETRY_WAIT_MS / 1000}s`,
+      );
+      await wait(RETRY_WAIT_MS);
+    }
+  }
+  throw lastError;
+};
+
+const fetchRecentlyPlayed = async (
+  api: SpotifyAPI,
+  username: string,
+  after: number | null,
+): Promise<RecentlyPlayedTrack[]> => {
+  const items: RecentlyPlayedTrack[] = [];
+  const seenUrls = new Set<string>();
+  let nextUrl: string | null =
+    after === null
+      ? "/me/player/recently-played?limit=50"
+      : `/me/player/recently-played?limit=50&after=${after}`;
+
+  for (let page = 0; nextUrl && page < MAX_PAGES; page += 1) {
+    if (seenUrls.has(nextUrl)) {
+      logger.warn(
+        `[${username}]: Spotify pagination repeated a next URL, stopping pagination`,
+      );
+      break;
+    }
+    seenUrls.add(nextUrl);
+    const data = await fetchPage(api, nextUrl, username);
+    items.push(...data.items);
+    nextUrl = data.next;
+    if (data.items.length === 0) {
+      break;
+    }
+  }
+  if (nextUrl) {
+    logger.warn(
+      `[${username}]: stopped recently-played pagination at ${MAX_PAGES} pages (${items.length} items)`,
+    );
+  }
+  return items;
+};
+
+/**
+ * One ingestion pass for a user. Exported so a manual-refresh route can call
+ * it (see report); `ignoreCursor` fetches the latest 50 plays with no
+ * `after` cursor at all, which recovers plays a stuck cursor hid. Dedup
+ * makes both modes safe to run at any time.
+ */
+export const refreshUser = async (
+  user: User,
+  options: { ignoreCursor?: boolean } = {},
+): Promise<RefreshSummary> => {
+  const summary: RefreshSummary = {
+    returned: 0,
+    stored: 0,
+    duplicates: 0,
+    blacklisted: 0,
+    skipped: 0,
+  };
   logger.info(`[${user.username}]: refreshing...`);
 
   if (!user.accessToken) {
     logger.error(
       `User ${user.username} has not access token, please relog to Spotify`,
     );
-    return;
+    return summary;
   }
 
-  const url = `/me/player/recently-played?limit=50&after=${
-    user.lastTimestamp - 1000 * 60 * 60 * 2
-  }`;
-  const spotifyApi = new SpotifyAPI(user._id.toString());
-
-  const items: RecentlyPlayedTrack[] = [];
-  let nextUrl = url;
-
-  do {
-    const response = await retryPromise(
-      () => spotifyApi.raw(nextUrl),
-      RETRY,
-      30,
+  const now = Date.now();
+  // lastTimestamp is the wall-clock time of the last successful poll, set in
+  // storeIterationOfLoop. It must never be in the future (server clock jump)
+  // or <= 0 (schema default for users not created via createUser): either
+  // makes `after` wrong and Spotify returns 0 items, and because an empty
+  // result used to leave lastTimestamp untouched, that state was permanent.
+  let base = user.lastTimestamp;
+  if (!base || base <= 0) {
+    logger.warn(
+      `[${user.username}]: lastTimestamp is ${base}, treating as a new user (last 24h)`,
     );
-    const { data } = response;
-    items.push(...data.items);
-    nextUrl = data.next;
-  } while (nextUrl);
+    base = now - 1000 * 60 * 60 * 24;
+  } else if (base > now + 1000 * 60 * 5) {
+    logger.warn(
+      `[${user.username}]: lastTimestamp ${new Date(base).toISOString()} is in the future (server clock skew?), clamping cursor to now`,
+    );
+    base = now;
+  }
+  const after = Math.max(0, base - OVERLAP_MS);
+  logger.debug(
+    `[${user.username}]: recently-played after=${after} (${new Date(after).toISOString()}), lastTimestamp=${user.lastTimestamp}`,
+  );
 
-  const lastTimestamp = Date.now();
+  const spotifyApi = new SpotifyAPI(user._id.toString());
+  let items = options.ignoreCursor
+    ? await fetchRecentlyPlayed(spotifyApi, user.username, null)
+    : await fetchRecentlyPlayed(spotifyApi, user.username, after);
 
-  if (items.length === 0) {
-    logger.info(`[${user.username}]: no new music`);
-    return;
+  if (items.length === 0 && !options.ignoreCursor) {
+    // A 0-item cursor result is ambiguous: genuinely nothing played in the
+    // window, or a cursor Spotify is silently returning nothing for.
+    // Cross-check once with no cursor and keep only plays inside the window
+    // we asked about; dedup drops anything already stored.
+    const fallback = await fetchRecentlyPlayed(spotifyApi, user.username, null);
+    const inWindow = fallback.filter(
+      (item) => new Date(item.played_at).getTime() > after,
+    );
+    if (inWindow.length > 0) {
+      logger.warn(
+        `[${user.username}]: cursor query (after=${after}) returned 0 items but no-cursor query returned ${inWindow.length} in-window plays (newest ${inWindow[0]?.played_at}); cursor was hiding plays, processing fallback results`,
+      );
+      items = inWindow;
+    } else {
+      logger.info(
+        `[${user.username}]: Spotify returned 0 items (cursor and no-cursor check agree), no new music`,
+      );
+      // Advance the cursor even on an empty poll. The 2h overlap means a
+      // play that appears late in recently-played is still caught, and the
+      // cursor can no longer get stuck days in the past (or in the future)
+      // returning 0 forever.
+      await storeInUser("_id", user._id, { lastTimestamp: Date.now() });
+      return summary;
+    }
   }
 
-  const spotifyTracks = items.map((e) => e.track);
+  summary.returned = items.length;
+  if (items.length >= 50) {
+    const oldest = items[items.length - 1]?.played_at;
+    logger.warn(
+      `[${user.username}]: Spotify returned a full 50 plays (oldest ${oldest}); if more than 50 tracks were played since the last successful poll, the oldest ones are beyond Spotify's recently-played limit and cannot be recovered from this endpoint`,
+    );
+  }
+
+  const iterationTimestamp = Date.now();
+  const spotifyTracks = items.map((e) => e.track).filter(Boolean);
   const { tracks, albums, artists } = await getTracksAlbumsArtists(
     user._id.toString(),
     spotifyTracks,
   );
+
+  const blacklistedArtists = user.settings?.blacklistedArtists ?? [];
   const infos: Omit<Infos, "owner">[] = [];
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i]!;
+  // Dedup against the DB does not see plays queued earlier in this same
+  // batch, so overlapping pages (or the fallback) could insert a play twice.
+  const seenInBatch = new Set<string>();
+  for (const item of items) {
+    if (!item.track?.id) {
+      // Local files / removed tracks can come back with a null id; there is
+      // nothing stable to store or dedup against.
+      summary.skipped += 1;
+      logger.warn(
+        `[${user.username}]: skipping play with no track id (local file?) played_at=${item.played_at} name=${item.track?.name ?? "unknown"}`,
+      );
+      continue;
+    }
+    const batchKey = `${item.track.id}|${item.played_at}`;
+    if (seenInBatch.has(batchKey)) {
+      summary.skipped += 1;
+      continue;
+    }
+    seenInBatch.add(batchKey);
+
     const date = new Date(item.played_at);
     const duplicate = await getCloseTrackId(
       user._id.toString(),
@@ -64,43 +243,53 @@ const loop = async (user: User) => {
       date,
       30,
     );
-    if (duplicate.length === 0) {
-      const isBlacklisted = user.settings.blacklistedArtists.find(
-        (a) => a === item.track.artists[0]?.id,
-      );
-      const [primaryArtist] = item.track.artists;
-      if (!primaryArtist) {
-        continue;
-      }
-      infos.push({
-        played_at: new Date(item.played_at),
-        durationMs: item.track.duration_ms,
-        albumId: item.track.album.id,
-        primaryArtistId: primaryArtist.id,
-        artistIds: item.track.artists.map((e) => e.id),
-        id: item.track.id,
-        ...(isBlacklisted ? { blacklistedBy: "artist" } : {}),
-      });
+    if (duplicate.length > 0) {
+      summary.duplicates += 1;
+      continue;
     }
+    const [primaryArtist] = item.track.artists ?? [];
+    if (!primaryArtist) {
+      summary.skipped += 1;
+      logger.warn(
+        `[${user.username}]: skipping play with no primary artist track=${item.track.id} (${item.track.name}) played_at=${item.played_at}`,
+      );
+      continue;
+    }
+    const isBlacklisted = blacklistedArtists.includes(primaryArtist.id);
+    if (isBlacklisted) {
+      summary.blacklisted += 1;
+    }
+    infos.push({
+      played_at: date,
+      durationMs: item.track.duration_ms,
+      albumId: item.track.album.id,
+      primaryArtistId: primaryArtist.id,
+      artistIds: item.track.artists.map((e) => e.id),
+      id: item.track.id,
+      ...(isBlacklisted ? { blacklistedBy: "artist" } : {}),
+    });
   }
+
+  // storeIterationOfLoop only advances lastTimestamp after the infos are
+  // stored, so a failure here is retried next poll instead of losing plays.
   await storeIterationOfLoop(
     user._id.toString(),
-    lastTimestamp,
+    iterationTimestamp,
     tracks,
     albums,
     artists,
     infos,
   );
+  summary.stored = infos.length;
   logger.info(
-    `[${user.username}]: ${tracks.length} tracks, ${albums.length} albums, ${artists.length} artists`,
+    `[${user.username}]: Spotify returned ${summary.returned}, stored ${summary.stored} new plays (${summary.blacklisted} blacklisted), skipped ${summary.duplicates} duplicates + ${summary.skipped} unusable; ${tracks.length} new tracks, ${albums.length} new albums, ${artists.length} new artists`,
   );
+  return summary;
 };
 
 const WAIT_MS = getWithDefault("POLL_INTERVAL_SECONDS", 60) * 1000;
 
 export const dbLoop = async () => {
-  // return;
-
   while (true) {
     try {
       const nbUsers = await getUserCount();
@@ -109,7 +298,7 @@ export const dbLoop = async () => {
         const users = await getUser(i);
         for (const us of users) {
           try {
-            await loop(us);
+            await refreshUser(us);
           } catch (error) {
             logger.error(`[${us.username}]: Error during refresh`, error);
             if (error instanceof HttpError) {

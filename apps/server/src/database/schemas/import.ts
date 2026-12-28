@@ -17,3 +17,6 @@ export const ImporterStateSchema = new Schema<ImporterState>(
   },
   { timestamps: true },
 );
+
+// getUserImporterState: find({ user }).sort({ createdAt: -1 })
+ImporterStateSchema.index({ user: 1, createdAt: -1 });

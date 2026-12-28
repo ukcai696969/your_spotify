@@ -403,28 +403,34 @@ export async function getStreaksAndCalendar(
     );
   }
 
-  const totals = await getTotalsInRange(user, start, end);
+  // Totals, most-listened hour and longest session are independent
+  // range scans; run them concurrently instead of sequentially.
+  const [totals, hourRows, sessions] = await Promise.all([
+    getTotalsInRange(user, start, end),
+    InfosModel.aggregate([
+      ...basicMatch(user._id, start, end),
+      {
+        $project: {
+          hour: getGroupByDateProjection(timezone).hour,
+          durationMs: 1,
+        },
+      },
+      {
+        $group: {
+          _id: "$hour",
+          count: { $sum: 1 },
+          durationMs: { $sum: "$durationMs" },
+        },
+      },
+      { $sort: { count: -1, durationMs: -1, _id: 1 } },
+      { $limit: 1 },
+    ]),
+    // Longest session within the range, reusing the existing
+    // sessionizer (10-minute gap threshold).
+    getLongestListeningSession(user._id.toString(), start, end),
+  ]);
   const activeDays = days.filter((day) => day.count > 0).length;
 
-  // Most-listened hour of day within the range (user timezone).
-  const hourRows = await InfosModel.aggregate([
-    ...basicMatch(user._id, start, end),
-    {
-      $project: {
-        hour: getGroupByDateProjection(timezone).hour,
-        durationMs: 1,
-      },
-    },
-    {
-      $group: {
-        _id: "$hour",
-        count: { $sum: 1 },
-        durationMs: { $sum: "$durationMs" },
-      },
-    },
-    { $sort: { count: -1, durationMs: -1, _id: 1 } },
-    { $limit: 1 },
-  ]);
   const mostListenedHour = hourRows[0]
     ? {
         hour: hourRows[0]._id as number,
@@ -434,14 +440,8 @@ export async function getStreaksAndCalendar(
       }
     : null;
 
-  // Longest session within the range, reusing the existing sessionizer
-  // (10-minute gap threshold). Its sessionLength spans first->last
-  // played_at; add the final track's length for the true duration.
-  const sessions = await getLongestListeningSession(
-    user._id.toString(),
-    start,
-    end,
-  );
+  // The sessionizer's sessionLength spans first->last played_at;
+  // add the final track's length for the true duration.
   let longestSession: {
     durationMs: number;
     minutes: number;
@@ -561,9 +561,24 @@ export async function getMonthlyWrapped(
   const timezone = resolveTimezone(user);
   const projection = getGroupByDateProjection(timezone);
   // Match on the calendar month in the user's timezone rather than
-  // converting month boundaries to UTC instants.
+  // converting month boundaries to UTC instants. The coarse
+  // played_at bound (+/- 2 days, more than any timezone offset) is a
+  // superset of that month, so results are unchanged, but it lets
+  // the owner+played_at index narrow each of the five aggregations
+  // below to ~one month instead of projecting year/month over the
+  // user's entire history.
+  const dayMs = 24 * 60 * 60 * 1000;
   const monthMatch: PipelineStage[] = [
-    ownerMatch(user._id),
+    {
+      $match: {
+        owner: user._id,
+        blacklistedBy: { $exists: 0 },
+        played_at: {
+          $gte: new Date(Date.UTC(year, month - 1, 1) - 2 * dayMs),
+          $lt: new Date(Date.UTC(year, month, 1) + 2 * dayMs),
+        },
+      },
+    },
     {
       $project: {
         year: projection.year,

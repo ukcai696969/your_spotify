@@ -214,16 +214,25 @@ export function extractDominantColour(
  * artwork simply keep the default accent.
  */
 function findArtworkUrl(): string | null {
-  const candidates = Array.from(document.images)
-    .filter(
-      (img) =>
-        img.src.startsWith("http") &&
-        (img.src.includes("scdn.co") || img.naturalWidth >= 160),
-    )
-    .map((img) => ({ src: img.src, area: img.clientWidth * img.clientHeight }))
-    .filter((candidate) => candidate.area >= 64 * 64)
-    .sort((a, b) => b.area - a.area);
-  return candidates[0]?.src ?? null;
+  const images = Array.from(document.images).filter(
+    (img) =>
+      img.src.startsWith("http") &&
+      (img.src.includes("scdn.co") || img.naturalWidth >= 160),
+  );
+  // Measure each distinct artwork once; lists repeat the same cover a lot,
+  // and clientWidth/clientHeight reads force synchronous layout.
+  const measured = new Set<string>();
+  const candidates: { src: string; area: number }[] = [];
+  images.forEach((img) => {
+    if (measured.has(img.src)) return;
+    measured.add(img.src);
+    candidates.push({ src: img.src, area: img.clientWidth * img.clientHeight });
+  });
+  return (
+    candidates
+      .filter((candidate) => candidate.area >= 64 * 64)
+      .sort((a, b) => b.area - a.area)[0]?.src ?? null
+  );
 }
 
 /* ------------------------------------------------------------------ */
@@ -319,11 +328,30 @@ export const useTheme = () => {
       });
     };
     scan();
-    const observer = new MutationObserver(() => {
+    // Only artwork changes can change the accent. Observing every DOM
+    // mutation (chart SVG, skeletons, text) and rescanning all images
+    // after each burst was wasted work on every page while Midnight is on.
+    const observer = new MutationObserver((records) => {
+      const artworkChanged = records.some(
+        (record) =>
+          (record.type === "attributes" &&
+            record.target instanceof HTMLImageElement) ||
+          Array.from(record.addedNodes).some(
+            (node) =>
+              node instanceof HTMLImageElement ||
+              (node instanceof Element && node.querySelector("img") !== null),
+          ),
+      );
+      if (!artworkChanged) return;
       window.clearTimeout(timer);
       timer = window.setTimeout(scan, 600);
     });
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["src"],
+    });
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
