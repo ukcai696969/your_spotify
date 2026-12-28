@@ -48,7 +48,8 @@ export interface RefreshSummary {
 
 const isRetryable = (error: unknown) => {
   if (error instanceof HttpError) {
-    return error.status === 408 || error.status === 429 || error.status >= 500;
+    // 429 is retried inside the queue; retrying here too multiplies stalls.
+    return error.status === 408 || error.status >= 500;
   }
   return true;
 };

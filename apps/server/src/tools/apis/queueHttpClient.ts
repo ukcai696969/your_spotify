@@ -1,3 +1,5 @@
+import { logger } from "../logger";
+
 export type RequestPriority = "normal" | "high";
 
 interface HttpClientRequestConfig {
@@ -46,6 +48,14 @@ export class HttpError extends Error {
 
 const DEFAULT_RETRY_429_MAX_ATTEMPTS = 5;
 const DEFAULT_RETRY_AFTER_MS = 1000;
+// Spotify app-level rate limits can send Retry-After of minutes to hours.
+// Never sleep that long, and never sleep while holding the serial queue:
+// that silently froze both the poller and login (login /me shares this
+// queue) with no log line. Cap the delay, release the queue, log it.
+const MAX_RETRY_AFTER_MS = 30_000;
+// Overall deadline from enqueue, so a request can never wait forever
+// behind a wedged queue; callers log/retry instead of hanging silently.
+const REQUEST_DEADLINE_MS = 60_000;
 
 function createQueueState(): QueueState {
   return {
@@ -98,6 +108,23 @@ export class QueuedHttpClient {
         reject,
         retry429AttemptCount: 0,
       };
+
+      const deadline = setTimeout(() => {
+        reject(
+          new Error(
+            `Spotify request timed out after ${REQUEST_DEADLINE_MS}ms in queue: ${config.method} ${config.url}`,
+          ),
+        );
+      }, REQUEST_DEADLINE_MS);
+      const settle = () => clearTimeout(deadline);
+      queueItem.resolve = ((value: HttpClientResponse<T>) => {
+        settle();
+        resolve(value);
+      }) as typeof queueItem.resolve;
+      queueItem.reject = ((reason?: unknown) => {
+        settle();
+        reject(reason);
+      }) as typeof queueItem.reject;
 
       this.enqueue(queueItem);
 
@@ -201,12 +228,22 @@ export class QueuedHttpClient {
       }
 
       queueItem.retry429AttemptCount += 1;
-      this.requeue(queueItem);
 
-      const retryAfterMs = this.parseRetryAfterHeader(response);
-      await this.sleep(retryAfterMs);
-      // The item is back in the queue and will resolve/reject when it is
-      // retried; do not also settle it with the 429 response here.
+      const retryAfterMs = Math.min(
+        this.parseRetryAfterHeader(response),
+        MAX_RETRY_AFTER_MS,
+      );
+      logger.warn(
+        `[spotify-queue] 429 rate limited on ${queueItem.config.method} ${queueItem.config.url}; retry ${queueItem.retry429AttemptCount}/${maxAttempts} in ${retryAfterMs}ms (queue released meanwhile)`,
+      );
+      // Do not sleep inside execute(): isProcessingQueue stays true for
+      // the whole sleep, freezing every other request including login.
+      // Release the queue and requeue after the delay instead. The item
+      // resolves/rejects when retried; do not settle it here.
+      setTimeout(() => {
+        this.requeue(queueItem);
+        this.processQueue();
+      }, retryAfterMs);
       return;
     }
 

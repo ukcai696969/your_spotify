@@ -21,7 +21,12 @@ export const connect = async () => {
   let lastError: Error | undefined;
   for (let i = 0; i < TRIES; i += 1) {
     try {
-      client = await connectToDb(endpoint, { connectTimeoutMS: 3000 });
+      client = await connectToDb(endpoint, {
+        connectTimeoutMS: 3000,
+        // Without this a stalled Mongo op hangs forever with no log.
+        socketTimeoutMS: 30_000,
+        serverSelectionTimeoutMS: 10_000,
+      });
     } catch (e) {
       lastError = e;
       logger.error(`Failed to connect to database, try ${i + 1}/${TRIES}`);

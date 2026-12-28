@@ -118,10 +118,16 @@ router.get("/spotify/callback", withGlobalPreferences, async (req, res) => {
     const infos = await spotifyProvider.exchangeCode(code, state);
     logger.info("[oauth] callback: code exchanged, fetching /me");
 
-    const client = spotifyProvider.getHttpClient(infos.accessToken);
-    const { data: spotifyMe } = await client.get<SpotifyMe>("/me", {
-      priority: "high",
+    // Direct fetch, not the shared serial queue: login must never wait
+    // behind poller requests or a rate-limit sleep in that queue.
+    const meResponse = await fetch("https://api.spotify.com/v1/me", {
+      headers: { Authorization: `Bearer ${infos.accessToken}` },
+      signal: AbortSignal.timeout(15000),
     });
+    if (!meResponse.ok) {
+      throw new Error(`Spotify /me failed: ${meResponse.status}`);
+    }
+    const spotifyMe = (await meResponse.json()) as SpotifyMe;
     logger.info("[oauth] callback: got /me, loading user");
     let user = await getUserFromField("spotifyId", spotifyMe.id, false);
     if (!user) {
