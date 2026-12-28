@@ -36,6 +36,27 @@ function storeTokenInCookie(
 }
 
 const OAUTH_COOKIE_NAME = "oauth";
+
+// Server-side record of issued OAuth states. The state cookie does not
+// reliably survive the round trip through Caddy/Spotify in every browser,
+// which made login bounce back to /login with a ZodError. The cookie is
+// still set as a fallback, but a state we issued in the last 10 minutes
+// is accepted either way. States are single-use.
+const issuedStates = new Map<string, number>();
+const STATE_TTL_MS = 10 * 60 * 1000;
+function rememberState(state: string) {
+  const now = Date.now();
+  for (const [key, expiry] of issuedStates) {
+    if (expiry < now) issuedStates.delete(key);
+  }
+  issuedStates.set(state, now + STATE_TTL_MS);
+}
+function consumeState(state: string): boolean {
+  const expiry = issuedStates.get(state);
+  if (!expiry) return false;
+  issuedStates.delete(state);
+  return expiry > Date.now();
+}
 const spotifyCallbackOAuthCookie = z.object({ state: z.string() });
 type OAuthCookie = z.infer<typeof spotifyCallbackOAuthCookie>;
 
@@ -54,6 +75,7 @@ router.get("/spotify", async (req, res) => {
     return;
   }
   const { url, state } = await spotifyProvider.getRedirect();
+  rememberState(state);
   const oauthCookie: OAuthCookie = { state };
 
   res.cookie(OAUTH_COOKIE_NAME, oauthCookie, {
@@ -72,20 +94,27 @@ router.get("/spotify/callback", withGlobalPreferences, async (req, res) => {
   const { code, state } = validate(query, spotifyCallback);
 
   try {
-    // Express serialises object cookies as "j:{...}"; cookie-parser does
-    // not always hand them back as objects, so accept string forms too.
-    const rawCookie: unknown = req.cookies[OAUTH_COOKIE_NAME];
-    const cookie = spotifyCallbackOAuthCookie.parse(
-      typeof rawCookie === "string"
-        ? JSON.parse(rawCookie.replace(/^j:/, ""))
-        : rawCookie,
-    );
+    // Accept the state if we issued it recently (server-side record) or
+    // if the cookie round-tripped and matches. Express serialises object
+    // cookies as "j:{...}" and cookie-parser does not always hand them
+    // back as objects, so accept string forms too.
+    let cookieState: string | undefined;
+    try {
+      const rawCookie: unknown = req.cookies[OAUTH_COOKIE_NAME];
+      cookieState = spotifyCallbackOAuthCookie.parse(
+        typeof rawCookie === "string"
+          ? JSON.parse(rawCookie.replace(/^j:/, ""))
+          : rawCookie,
+      ).state;
+    } catch {
+      cookieState = undefined;
+    }
 
-    if (state !== cookie.state) {
+    if (!consumeState(state) && state !== cookieState) {
       throw new Error("State does not match");
     }
 
-    const infos = await spotifyProvider.exchangeCode(code, cookie.state);
+    const infos = await spotifyProvider.exchangeCode(code, state);
 
     const client = spotifyProvider.getHttpClient(infos.accessToken);
     const { data: spotifyMe } = await client.get<SpotifyMe>("/me", {
