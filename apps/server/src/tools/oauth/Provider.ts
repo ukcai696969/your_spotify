@@ -38,26 +38,42 @@ export class Spotify implements Provider {
     return { url: authorizeUrl.toString(), state };
   }
 
-  async exchangeCode(code: string, state: string) {
-    const { data } = await this.client.post(
-      "https://accounts.spotify.com/api/token",
-      {
-        params: {
-          grant_type: "authorization_code",
-          code,
-          redirect_uri: this.redirectUri,
-          state,
-        },
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          // Same Basic auth as refresh(); previously client_secret was sent
-          // as a query parameter, i.e. in the URL.
-          Authorization: `Basic ${Buffer.from(
-            `${this.clientId}:${this.clientSecret}`,
-          ).toString("base64")}`,
-        },
+
+  // Token calls bypass the shared queued HTTP client: that queue is serial
+  // and shared with the polling loop, so a login could wait behind poll
+  // retries (429 sleeps) and appear stuck on the login page. Spotify also
+  // expects these parameters form-encoded in the body, not the query.
+  private async tokenRequest(params: Record<string, string>) {
+    const response = await fetch("https://accounts.spotify.com/api/token", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: `Basic ${Buffer.from(
+          `${this.clientId}:${this.clientSecret}`,
+        ).toString("base64")}`,
       },
-    );
+      body: new URLSearchParams(params),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = (await response.json().catch(() => ({}))) as Record<
+      string,
+      any
+    >;
+    if (!response.ok) {
+      throw new Error(
+        `Spotify token request failed: ${response.status} ${JSON.stringify(data)}`,
+      );
+    }
+    return data;
+  }
+
+  async exchangeCode(code: string, state: string) {
+    const data = await this.tokenRequest({
+      grant_type: "authorization_code",
+      code,
+      redirect_uri: this.redirectUri,
+      state,
+    });
 
     return {
       accessToken: data.access_token,
@@ -67,18 +83,10 @@ export class Spotify implements Provider {
   }
 
   async refresh(refresh: string) {
-    const { data } = await this.client.post(
-      "https://accounts.spotify.com/api/token",
-      {
-        params: { grant_type: "refresh_token", refresh_token: refresh },
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          Authorization: `Basic ${Buffer.from(
-            `${this.clientId}:${this.clientSecret}`,
-          ).toString("base64")}`,
-        },
-      },
-    );
+    const data = await this.tokenRequest({
+      grant_type: "refresh_token",
+      refresh_token: refresh,
+    });
 
     return {
       accessToken: data.access_token as string,
