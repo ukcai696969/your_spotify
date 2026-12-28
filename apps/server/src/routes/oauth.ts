@@ -114,12 +114,15 @@ router.get("/spotify/callback", withGlobalPreferences, async (req, res) => {
       throw new Error("State does not match");
     }
 
+    logger.info("[oauth] callback: exchanging code");
     const infos = await spotifyProvider.exchangeCode(code, state);
+    logger.info("[oauth] callback: code exchanged, fetching /me");
 
     const client = spotifyProvider.getHttpClient(infos.accessToken);
     const { data: spotifyMe } = await client.get<SpotifyMe>("/me", {
       priority: "high",
     });
+    logger.info("[oauth] callback: got /me, loading user");
     let user = await getUserFromField("spotifyId", spotifyMe.id, false);
     if (!user) {
       if (!globalPreferences.allowRegistrations) {
@@ -132,7 +135,9 @@ router.get("/spotify/callback", withGlobalPreferences, async (req, res) => {
         nbUsers === 0,
       );
     }
+    logger.info("[oauth] callback: storing tokens");
     await storeInUser("_id", user._id, infos);
+    logger.info("[oauth] callback: done, redirecting");
     const privateData = await getPrivateData();
     if (!privateData?.jwtPrivateKey) {
       throw new Error("No private data found, cannot sign JWT");
