@@ -38,6 +38,12 @@ const validators = {
   // Public now-playing endpoint (fork feature). Off unless explicitly true;
   // a valid per-user public token (?token=...) also unlocks it for that user.
   NOW_PLAYING_PUBLIC: z.preprocess(toBoolean, z.boolean().optional()),
+  // How often to poll Spotify recently-played, in seconds (fork feature).
+  // Default 60. Minimum 30 to stay well inside Spotify rate limits.
+  POLL_INTERVAL_SECONDS: z.preprocess(
+    toNumber,
+    z.number().int().min(30).max(3600).optional(),
+  ),
 } as const;
 
 const validatedEnv: Record<string, any> = {};

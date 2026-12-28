@@ -6,6 +6,7 @@ import { RecentlyPlayedTrack } from "../database/schemas/track";
 import { User } from "../database/schemas/user";
 import { HttpError } from "../tools/apis/queueHttpClient";
 import { SpotifyAPI } from "../tools/apis/spotifyApi";
+import { getWithDefault } from "../tools/env";
 import { logger } from "../tools/logger";
 import { retryPromise, wait } from "../tools/misc";
 import { getTracksAlbumsArtists, storeIterationOfLoop } from "./dbTools";
@@ -22,7 +23,7 @@ const loop = async (user: User) => {
     return;
   }
 
-  const url = `/me/player/recently-played?after=${
+  const url = `/me/player/recently-played?limit=50&after=${
     user.lastTimestamp - 1000 * 60 * 60 * 2
   }`;
   const spotifyApi = new SpotifyAPI(user._id.toString());
@@ -95,7 +96,7 @@ const loop = async (user: User) => {
   );
 };
 
-const WAIT_MS = 120 * 1000;
+const WAIT_MS = getWithDefault("POLL_INTERVAL_SECONDS", 60) * 1000;
 
 export const dbLoop = async () => {
   // return;
