@@ -9,7 +9,8 @@ import {
 import { Infos } from "../database/schemas/info";
 import { RecentlyPlayedTrack } from "../database/schemas/track";
 import { User } from "../database/schemas/user";
-import { HttpError } from "../tools/apis/queueHttpClient";
+import { spotifyHttpClientFactory } from "../tools/apis/queuedHttpClient.providers";
+import { HttpError, QueueDeadlineError } from "../tools/apis/queueHttpClient";
 import { SpotifyAPI } from "../tools/apis/spotifyApi";
 import { getWithDefault } from "../tools/env";
 import { logger } from "../tools/logger";
@@ -21,7 +22,7 @@ import { getTracksAlbumsArtists, storeIterationOfLoop } from "./dbTools";
 // retrying 10 times with 30s waits here just stalls every other user for
 // ~5 minutes and delays ingestion. 4xx responses (bad cursor, dead token,
 // missing scope) will not fix themselves within seconds, so fail fast and
-// let the log say why. 429 is already retried inside the HTTP queue.
+// let the log say why. 429 is handled inside the HTTP queue / rate-limit gate.
 const MAX_ATTEMPTS = 3;
 const RETRY_WAIT_MS = 10 * 1000;
 // Spotify's recently-played endpoint only ever exposes the 50 most recent
@@ -47,8 +48,14 @@ export interface RefreshSummary {
 }
 
 const isRetryable = (error: unknown) => {
+  if (error instanceof QueueDeadlineError) {
+    // Already waited the full queue deadline; an inline retry would just
+    // queue behind whatever wedged/rate-limited us. Next poll is the retry.
+    return false;
+  }
   if (error instanceof HttpError) {
-    // 429 is retried inside the queue; retrying here too multiplies stalls.
+    // 429 is handled inside the queue / by the rate-limit gate; retrying
+    // here too multiplies stalls.
     return error.status === 408 || error.status >= 500;
   }
   return true;
@@ -291,16 +298,62 @@ export const refreshUser = async (
 const WAIT_MS = getWithDefault("POLL_INTERVAL_SECONDS", 60) * 1000;
 
 export const dbLoop = async () => {
+  // Gate value we last logged, so a long gate logs once per episode
+  // instead of once per pass while we wait it out.
+  let loggedGateUntil = 0;
   while (true) {
+    // Rate-limit gate: a 429 (see queueHttpClient) pauses polling until
+    // Spotify's Retry-After (capped there at 30min) instead of every user
+    // in the pass hammering into the same limit. Manual refresh calls
+    // refreshUser directly and bypasses this gate on purpose.
+    const gateUntil = spotifyHttpClientFactory.rateLimitedUntil();
+    const gateRemainingMs = gateUntil - Date.now();
+    if (gateRemainingMs > 0) {
+      if (loggedGateUntil !== gateUntil) {
+        loggedGateUntil = gateUntil;
+        logger.warn(
+          `[DbLoop] Spotify rate-limit gate active until ${new Date(gateUntil).toISOString()} (${gateRemainingMs}ms remaining), pausing polling`,
+        );
+      }
+      await wait(Math.min(gateRemainingMs, WAIT_MS));
+      continue;
+    }
     try {
       const nbUsers = await getUserCount();
       logger.info(`[DbLoop] starting for ${nbUsers} users`);
-      for (let i = 0; i < nbUsers; i += 1) {
+      let gateTripped = false;
+      for (let i = 0; i < nbUsers && !gateTripped; i += 1) {
         const users = await getUser(i);
         for (const us of users) {
+          // A 429 during this pass trips the gate; stop the pass rather
+          // than sending the remaining users into the same limit.
+          const trippedUntil = spotifyHttpClientFactory.rateLimitedUntil();
+          if (trippedUntil > Date.now()) {
+            logger.warn(
+              `[DbLoop] Spotify rate-limit gate tripped until ${new Date(trippedUntil).toISOString()}, breaking pass`,
+            );
+            gateTripped = true;
+            break;
+          }
           try {
             await refreshUser(us);
           } catch (error) {
+            if (
+              (error instanceof HttpError && error.status === 429) ||
+              error instanceof QueueDeadlineError
+            ) {
+              const until = spotifyHttpClientFactory.rateLimitedUntil();
+              logger.warn(
+                `[${us.username}]: ${error instanceof QueueDeadlineError ? "queue deadline exceeded" : "Spotify 429 rate limited"}, breaking pass; rate-limit gate until ${
+                  until > Date.now()
+                    ? new Date(until).toISOString()
+                    : "not active"
+                }`,
+                error.message,
+              );
+              gateTripped = true;
+              break;
+            }
             logger.error(`[${us.username}]: Error during refresh`, error);
             if (error instanceof HttpError) {
               logger.info("Response of failed request", error.message);

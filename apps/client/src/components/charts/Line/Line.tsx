@@ -16,12 +16,22 @@ interface LineProps<
   data: D[];
   xFormat?: React.ComponentProps<typeof XAxis>["tickFormatter"];
   yFormat?: React.ComponentProps<typeof YAxis>["tickFormatter"];
+  // Defaults to a zero baseline, which suits counts/durations. Series whose
+  // values sit far from zero (e.g. a calendar year) must pass
+  // ["dataMin", "dataMax"] or their variation is flattened against the axis.
+  yDomain?: React.ComponentProps<typeof YAxis>["domain"];
   customTooltip?: ContentType<any, any>;
 }
 
 export default function Line<
   D extends { x: number; y: number; dateWithPrecision: DateWithPrecision },
->({ data, xFormat, yFormat, customTooltip }: LineProps<D>) {
+>({
+  data,
+  xFormat,
+  yFormat,
+  yDomain = [0, "dataMax"],
+  customTooltip,
+}: LineProps<D>) {
   return (
     <ResponsiveContainer width="100%" height="100%">
       <LineChart data={data}>
@@ -45,7 +55,7 @@ export default function Line<
           style={{ fontWeight: "bold" }}
         />
         <YAxis
-          domain={["dataMin", "dataMax"]}
+          domain={yDomain}
           tickFormatter={yFormat}
           width="auto"
           tick={{ fill: "var(--text-grey)" }}

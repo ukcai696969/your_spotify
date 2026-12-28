@@ -138,7 +138,11 @@ export async function runImporter<T extends ImporterStateType>(
     logger.error(
       "This import failed, but metadata is kept so that you can retry it later in the settings",
     );
+  } finally {
+    // Also when init fails (early return above), otherwise the user stays
+    // in userImporters and every later import is refused as
+    // ALREADY_IMPORTING until a restart.
+    clearCache(userId);
+    delete userImporters[userId];
   }
-  clearCache(userId);
-  delete userImporters[userId];
 }

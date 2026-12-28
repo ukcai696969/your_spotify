@@ -60,6 +60,7 @@ export default function AverageAlbumReleaseDate({
         data={data}
         xFormat={formatX}
         yFormat={formatYAxisDate}
+        yDomain={["dataMin", "dataMax"]}
         customTooltip={
           <Tooltip
             title={formatXAxisDateTooltip}

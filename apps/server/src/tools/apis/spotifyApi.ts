@@ -5,9 +5,9 @@ import { SpotifyAlbum } from "../../database/schemas/album";
 import { SpotifyArtist } from "../../database/schemas/artist";
 import { SpotifyTrack } from "../../database/schemas/track";
 import { logger } from "../logger";
-import { chunk } from "../misc";
+import { chunk, wait } from "../misc";
 import { spotifyProvider } from "../oauth/Provider";
-import { HttpError } from "./queueHttpClient";
+import { HttpError, QueueDeadlineError } from "./queueHttpClient";
 
 export interface SpotifyMe {
   id: string;
@@ -33,6 +33,73 @@ export interface SpotifyCurrentlyPlaying {
   timestamp?: number;
   currently_playing_type?: string;
   item: SpotifyTrack | null;
+}
+
+/**
+ * Album/artist metadata lookups are best-effort: a 404 (or other failure)
+ * yields `undefined` and the caller carries on without that metadata.
+ * Rate limiting must NOT be swallowed, though: a 429 / queue deadline
+ * hidden as `undefined` defeats the rate-limit gate and lets an import
+ * report success while silently dropping artist/album metadata for every
+ * remaining item. A 403 is likewise a real auth/scope problem (e.g. token
+ * predates a scope) that must surface, not masquerade as "not found".
+ */
+function rethrowIfRateLimitedOrForbidden(e: unknown): void {
+  if (e instanceof QueueDeadlineError) {
+    throw e;
+  }
+  if (e instanceof HttpError && (e.status === 429 || e.status === 403)) {
+    throw e;
+  }
+}
+
+/**
+ * Retry policy for history-import Spotify lookups (misc.retryPromise has
+ * no predicate support). Transient failures (5xx, 408, network) retry up
+ * to `max` attempts, `timeSeconds` apart, as before. A 429, a queue
+ * deadline, or any other 4xx fails fast instead: retrying a rate limit
+ * inline for 10 x 30s just hammers Spotify while it is telling us to
+ * back off, and a non-408 4xx will not succeed on retry. Throwing marks
+ * the import state "failure" with metadata kept, so it can be resumed
+ * later from the stored position.
+ */
+export async function retryImportLookup<T>(
+  fn: () => Promise<T>,
+  max = 10,
+  timeSeconds = 30,
+): Promise<T> {
+  let lastError: unknown;
+  for (let i = 0; i < max; i += 1) {
+    const isLastTry = i === max - 1;
+    try {
+      return await fn();
+    } catch (e) {
+      const nonRetryable =
+        e instanceof QueueDeadlineError ||
+        (e instanceof HttpError &&
+          e.status >= 400 &&
+          e.status < 500 &&
+          e.status !== 408);
+      if (nonRetryable) {
+        logger.error(
+          `Spotify import lookup failed with a non-retryable error (${
+            e instanceof HttpError ? `HTTP ${e.status}` : "queue deadline"
+          }); failing the import now so it can be retried later instead of retrying inline`,
+        );
+        throw e;
+      }
+      lastError = e;
+      logger.error(
+        `Retrying crashed promise, ${i + 1}/${max}${
+          isLastTry ? "" : `, retrying in ${timeSeconds} seconds...`
+        }`,
+      );
+    }
+    if (!isLastTry) {
+      await wait(timeSeconds * 1000);
+    }
+  }
+  throw lastError;
 }
 
 export class SpotifyAPI {
@@ -205,8 +272,24 @@ export class SpotifyAPI {
       const client = await this.checkToken();
       const res = await client.get(`/tracks/${id}`);
       return res.data as SpotifyTrack;
-    } catch {
-      return undefined;
+    } catch (e) {
+      // Only a real 404 means the track does not exist; a 400 means the id
+      // itself is invalid (poison id from an import file / stored info).
+      // Both are permanent for this id, so return undefined (callers cache
+      // it as non-existent) instead of throwing on every import resume /
+      // poll forever. Transient errors (429, 403, 5xx, network, auth,
+      // queue deadline) must propagate: callers such as the history
+      // importer cache `undefined` as "track does not exist" and would
+      // silently drop every play of it while reporting success.
+      if (e instanceof HttpError && (e.status === 404 || e.status === 400)) {
+        if (e.status === 400) {
+          logger.warn(
+            `Track ${id} rejected by Spotify as an invalid id (400), treating as not found`,
+          );
+        }
+        return undefined;
+      }
+      throw e;
     }
   }
 
@@ -224,7 +307,8 @@ export class SpotifyAPI {
       const client = await this.checkToken();
       const res = await client.get(`/albums/${id}`);
       return res.data as SpotifyAlbum;
-    } catch {
+    } catch (e) {
+      rethrowIfRateLimitedOrForbidden(e);
       return undefined;
     }
   }
@@ -243,7 +327,8 @@ export class SpotifyAPI {
       const client = await this.checkToken();
       const res = await client.get(`/artists/${id}`);
       return res.data as SpotifyArtist;
-    } catch {
+    } catch (e) {
+      rethrowIfRateLimitedOrForbidden(e);
       return undefined;
     }
   }

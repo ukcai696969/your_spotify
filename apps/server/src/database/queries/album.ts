@@ -1,13 +1,14 @@
 import { AlbumModel, InfosModel } from "../Models";
 import { User } from "../schemas/user";
+import { diacriticInsensitiveRegex } from "./searchRegex";
 
 export const getAlbums = (albumsId: string[]) =>
   AlbumModel.find({ id: { $in: albumsId } });
 
 export const searchAlbum = (str: string) =>
-  AlbumModel.find({ name: { $regex: new RegExp(str, "i") } }).populate(
-    "full_artists",
-  );
+  AlbumModel.find({
+    name: { $regex: diacriticInsensitiveRegex(str) },
+  }).populate("full_artists");
 
 export const getAlbumInfos = (albumId: string) => [
   {

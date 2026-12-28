@@ -15,9 +15,9 @@ import {
   getTracksAlbumsArtists,
   storeTrackAlbumArtist,
 } from "../../spotify/dbTools";
-import { SpotifyAPI } from "../apis/spotifyApi";
+import { retryImportLookup, SpotifyAPI } from "../apis/spotifyApi";
 import { logger } from "../logger";
-import { minOfArray, retryPromise } from "../misc";
+import { minOfArray } from "../misc";
 import { Unpack } from "../types";
 import { getFromCacheString, setToCacheString } from "./cache";
 import { FullPrivacyImporterState, HistoryImporter } from "./types";
@@ -59,7 +59,10 @@ export class FullPrivacyImporter implements HistoryImporter<"full-privacy"> {
     if (spotifyIds.length === 0) {
       return [];
     }
-    const res = await retryPromise(
+    // retryImportLookup, not retryPromise: 429 / queue deadline / other
+    // 4xx fail fast (import marked failure, resumable later) instead of
+    // retrying inline 10 x 30s against a rate limit.
+    const res = await retryImportLookup(
       () => this.spotifyApi.getTracks(spotifyIds),
       10,
       30,
@@ -89,7 +92,9 @@ export class FullPrivacyImporter implements HistoryImporter<"full-privacy"> {
       const date = new Date(item.played_at);
       const duplicate = duplicates[i];
       const currentImportDuplicate = finalInfos.find(
-        (e) => Math.abs(e.played_at.getTime() - date.getTime()) <= 60 * 1000,
+        (e) =>
+          e.id === item.track.id &&
+          Math.abs(e.played_at.getTime() - date.getTime()) <= 60 * 1000,
       );
       if (duplicate || currentImportDuplicate) {
         logger.info(
@@ -110,8 +115,12 @@ export class FullPrivacyImporter implements HistoryImporter<"full-privacy"> {
         durationMs: item.track.duration_ms,
       });
     }
-    await setImporterStateCurrent(this.id, this.currentItem + 1);
+    // Store the plays BEFORE advancing the resume point: if storing
+    // throws (or the process dies between the two), current stays put
+    // and resume reprocesses this batch; dedup drops anything that did
+    // land. The old order could skip this batch forever.
     await addTrackIdsToUser(this.userId.toString(), finalInfos);
+    await setImporterStateCurrent(this.id, this.currentItem + 1);
     const min = minOfArray(finalInfos, (info) => info.played_at.getTime());
     if (min) {
       const minInfo = finalInfos[min.minIndex];
@@ -182,6 +191,11 @@ export class FullPrivacyImporter implements HistoryImporter<"full-privacy"> {
         continue;
       }
       if (searchedItem === undefined) {
+        // getTrack only returns undefined on a genuine Spotify 404 (or a
+        // 400 invalid/poison id); 429/5xx/network errors throw (after
+        // retryImportLookup in search()) and fail the import instead of
+        // being cached as non-existent.
+        logger.warn(`Track ${id} was not found on Spotify (404/400), skipping`);
         setToCacheString(this.userId.toString(), id, { exists: false });
         continue;
       }
@@ -254,6 +268,13 @@ export class FullPrivacyImporter implements HistoryImporter<"full-privacy"> {
         items.push({ track: item.track, played_at: content.ts });
       }
       if (items.length >= 20) {
+        // Force-flush buffered ids BEFORE storing: storeItems advances
+        // the resume point to i + 1, which must cover every element
+        // <= i. Plays still sitting in idsToSearch (added at indices
+        // <= i, not yet searched) would otherwise be skipped forever
+        // on resume. After the flush they are in `items` (or cached
+        // as non-existent) and stored with this batch.
+        idsToSearch = await this.checkIdsToSearch(idsToSearch, items, true);
         await this.storeItems(this.userId, items);
         items = [];
       }

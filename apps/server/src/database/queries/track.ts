@@ -1,13 +1,14 @@
 import { Timesplit } from "../../tools/types";
 import { InfosModel, TrackModel } from "../Models";
 import { User } from "../schemas/user";
+import { diacriticInsensitiveRegex } from "./searchRegex";
 import { getGroupByDateProjection, getGroupingByTimeSplit } from "./statsTools";
 
 export const getTracks = (tracksId: string[]) =>
   TrackModel.find({ id: { $in: tracksId } });
 
 export const searchTrack = (str: string) =>
-  TrackModel.find({ name: { $regex: new RegExp(str, "i") } })
+  TrackModel.find({ name: { $regex: diacriticInsensitiveRegex(str) } })
     .populate("full_album")
     .populate("full_artists");
 

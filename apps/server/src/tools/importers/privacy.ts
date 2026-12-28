@@ -15,14 +15,9 @@ import {
   getTracksAlbumsArtists,
   storeTrackAlbumArtist,
 } from "../../spotify/dbTools";
-import { SpotifyAPI } from "../apis/spotifyApi";
+import { retryImportLookup, SpotifyAPI } from "../apis/spotifyApi";
 import { logger } from "../logger";
-import {
-  beforeParenthesis,
-  minOfArray,
-  removeDiacritics,
-  retryPromise,
-} from "../misc";
+import { beforeParenthesis, minOfArray, removeDiacritics } from "../misc";
 import { Unpack } from "../types";
 import { getFromCache, setToCache, SpotifyTrackCacheItem } from "./cache";
 import { HistoryImporter, PrivacyImporterState } from "./types";
@@ -58,7 +53,10 @@ export class PrivacyImporter implements HistoryImporter<"privacy"> {
   }
 
   search = async (track: string, artist: string) => {
-    const res = await retryPromise(
+    // retryImportLookup, not retryPromise: 429 / queue deadline / other
+    // 4xx fail fast (import marked failure, resumable later) instead of
+    // retrying inline 10 x 30s against a rate limit.
+    const res = await retryImportLookup(
       () => this.spotifyApi.search(track, artist),
       10,
       30,
@@ -88,7 +86,9 @@ export class PrivacyImporter implements HistoryImporter<"privacy"> {
       const date = new Date(`${item.played_at}Z`);
       const duplicate = duplicates[i];
       const currentImportDuplicate = finalInfos.find(
-        (e) => Math.abs(e.played_at.getTime() - date.getTime()) <= 60 * 1000,
+        (e) =>
+          e.id === item.track.id &&
+          Math.abs(e.played_at.getTime() - date.getTime()) <= 60 * 1000,
       );
       if (duplicate || currentImportDuplicate) {
         logger.info(
@@ -109,8 +109,12 @@ export class PrivacyImporter implements HistoryImporter<"privacy"> {
         durationMs: item.track.duration_ms,
       });
     }
-    await setImporterStateCurrent(this.id, this.currentItem + 1);
+    // Store the plays BEFORE advancing the resume point: if storing
+    // throws (or the process dies between the two), current stays put
+    // and resume reprocesses this batch; dedup drops anything that did
+    // land. The old order could skip this batch forever.
     await addTrackIdsToUser(this.userId.toString(), finalInfos);
+    await setImporterStateCurrent(this.id, this.currentItem + 1);
     const min = minOfArray(finalInfos, (info) => info.played_at.getTime());
     if (min) {
       const minInfo = finalInfos[min.minIndex];

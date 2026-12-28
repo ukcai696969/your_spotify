@@ -1,13 +1,14 @@
 import { Timesplit } from "../../tools/types";
 import { ArtistModel, InfosModel } from "../Models";
 import { User } from "../schemas/user";
+import { diacriticInsensitiveRegex } from "./searchRegex";
 import { getGroupByDateProjection, getGroupingByTimeSplit } from "./statsTools";
 
 export const getArtists = (artistIds: string[]) =>
   ArtistModel.find({ id: { $in: artistIds } });
 
 export const searchArtist = (str: string) =>
-  ArtistModel.find({ name: { $regex: new RegExp(str, "i") } });
+  ArtistModel.find({ name: { $regex: diacriticInsensitiveRegex(str) } });
 
 export const getArtistInfos = (artistId: string) => [
   {
