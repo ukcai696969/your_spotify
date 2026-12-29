@@ -32,12 +32,19 @@ export async function featureGet<T = unknown>(
   return data;
 }
 
+export interface FeaturePostOptions {
+  /** Abort the request after this many milliseconds (axios timeout). */
+  timeoutMs?: number;
+}
+
 export async function featurePost<T = unknown>(
   path: string,
   body: Record<string, unknown> = {},
+  options: FeaturePostOptions = {},
 ): Promise<T> {
   const { data } = await axios.post<T>(path, body, {
     params: { token: api.publicToken ?? undefined },
+    ...(options.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
   });
   return data;
 }

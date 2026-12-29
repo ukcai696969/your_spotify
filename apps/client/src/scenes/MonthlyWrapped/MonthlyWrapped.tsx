@@ -21,6 +21,7 @@ import {
   str,
 } from "../shared/featureApi";
 import FeatureNav from "../shared/FeatureNav";
+import TopPlaylistButton from "../shared/TopPlaylistButton";
 
 import s from "../shared/shared.module.css";
 
@@ -264,6 +265,7 @@ export default function MonthlyWrapped() {
               Download share image
             </Button>
           )}
+          <TopPlaylistButton defaultRange="month" defaultMonth={month} />
         </div>
 
         {loading && <Loader text={`Loading ${monthLabel(month)}…`} />}

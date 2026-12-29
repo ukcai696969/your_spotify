@@ -7,6 +7,7 @@ import Loader from "../../../components/Loader";
 import { selectRawIntervalDetail } from "../../../services/redux/modules/user/selector";
 import { GridWrapper } from "../../../components/Grid";
 import { useInfiniteScroll } from "../../../services/hooks/scrolling";
+import TopPlaylistButton from "../../shared/TopPlaylistButton";
 import AlbumHeader from "./Album/AlbumHeader";
 import Album from "./Album";
 import s from "./index.module.css";
@@ -25,7 +26,7 @@ export default function Albums() {
         subtitle="Here are the albums you listened to the most"
       />
       <div className={s.content}>
-        <TitleCard title="Top albums" noBorder>
+        <TitleCard title="Top albums" noBorder right={<TopPlaylistButton />}>
           <InfiniteScroll
             next={onNext}
             hasMore={hasMore}

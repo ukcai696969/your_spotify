@@ -7,6 +7,7 @@ import TitleCard from "../../../components/TitleCard";
 import { api } from "../../../services/apis/api";
 import { useInfiniteScroll } from "../../../services/hooks/scrolling";
 import { selectRawIntervalDetail } from "../../../services/redux/modules/user/selector";
+import TopPlaylistButton from "../../shared/TopPlaylistButton";
 import Artist from "./Artist";
 import ArtistHeader from "./Artist/ArtistHeader";
 import s from "./index.module.css";
@@ -25,7 +26,7 @@ export default function Artists() {
         subtitle="Here are the artists you listened to the most"
       />
       <div className={s.content}>
-        <TitleCard title="Top artists" noBorder>
+        <TitleCard title="Top artists" noBorder right={<TopPlaylistButton />}>
           <InfiniteScroll
             next={onNext}
             hasMore={hasMore}

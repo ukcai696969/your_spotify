@@ -7,6 +7,7 @@ import { SpotifyTrack } from "../../database/schemas/track";
 import { logger } from "../logger";
 import { chunk, wait } from "../misc";
 import { spotifyProvider, SpotifyTokenEndpointError } from "../oauth/Provider";
+import { spotifyTrackUris } from "../topPlaylist";
 import { spotifyHttpClientFactory } from "./queuedHttpClient.providers";
 import {
   HttpError,
@@ -75,9 +76,16 @@ const throwIfRateLimitGateActive = () => {
   }
 };
 
-/** Low-priority work only: never gate the poller or login paths. */
-const throwIfGateActiveForPriority = (priority?: RequestPriority) => {
-  if (priority === "low") {
+/**
+ * Gate-check for low-priority work and for explicitly gate-aware
+ * callers (top-playlist writes at normal priority): never gate the
+ * poller or login paths, which pass neither.
+ */
+const throwIfGateActiveForPriority = (
+  priority?: RequestPriority,
+  gateAware?: boolean,
+) => {
+  if (priority === "low" || gateAware) {
     throwIfRateLimitGateActive();
   }
 };
@@ -108,6 +116,54 @@ export interface SpotifyCreatedPlaylist {
   public: boolean | null;
   external_urls?: { spotify?: string };
 }
+
+export interface SpotifyPlaylistDetails {
+  id: string;
+  name: string;
+  public: boolean | null;
+  external_urls?: { spotify?: string };
+  owner?: { id: string };
+  // Feb 2026: playlist `tracks` field renamed to `items`.
+  items?: { total: number };
+}
+
+/**
+ * Queue behaviour for a playlist write. User-facing writes that must
+ * fail fast (top-playlist) pass retry429MaxAttempts: 0 and a short
+ * deadline so a Spotify rate limit surfaces immediately instead of
+ * queueing retries behind the poller/login traffic.
+ */
+export interface PlaylistWriteOptions {
+  priority?: RequestPriority;
+  retry429MaxAttempts?: number;
+  deadlineMs?: number;
+  /**
+   * Fail fast (RateLimitGateError, no Spotify call spent) if the
+   * shared 429 gate is active at any point: before each sub-call,
+   * before/after a 401 token-refresh retry, and again at queue
+   * execution time. Lets a normal-priority user-facing write respect
+   * the gate without dropping to low priority behind enrichment.
+   * Defaults off, preserving rediscover / Tops behaviour.
+   */
+  gateAware?: boolean;
+  /**
+   * createPlaylist only: invoked with the created playlist
+   * immediately after the create POST succeeds and BEFORE any tracks
+   * are added, so the caller can persist the playlist id first. If
+   * adding tracks then fails, the playlist is already recorded and a
+   * retry can update it instead of orphaning it and creating another.
+   * Errors thrown by the callback abort the track add and propagate.
+   */
+  onCreated?: (playlist: SpotifyCreatedPlaylist) => Promise<void> | void;
+}
+
+/** Queue config fields shared by every playlist sub-call. */
+const playlistQueueOptions = (options?: PlaylistWriteOptions) => ({
+  priority: options?.priority,
+  retry429MaxAttempts: options?.retry429MaxAttempts,
+  deadlineMs: options?.deadlineMs,
+  respectRateLimitGate: options?.gateAware,
+});
 
 export interface SpotifyCurrentlyPlaying {
   is_playing: boolean;
@@ -341,25 +397,26 @@ export class SpotifyAPI {
   private async withAuthRetry<T>(
     fn: (client: Awaited<ReturnType<SpotifyAPI["checkToken"]>>) => Promise<T>,
     priority?: RequestPriority,
+    gateAware?: boolean,
   ): Promise<T> {
-    // Low-priority: check the gate before spending even a token
-    // refresh, and again before the 401 auth-retry call — the gate
+    // Low-priority / gate-aware: check the gate before spending even
+    // a token refresh, and again around the 401 auth-retry — the gate
     // may have tripped (another request's 429) while this request
-    // was queued/in flight. The queue re-checks at execution too.
-    // Poller/login priorities pass no/low-less priority and are
-    // never gated here.
-    throwIfGateActiveForPriority(priority);
+    // was queued/in flight, and the retry must not spend into it.
+    // The queue re-checks at execution too. Poller/login pass neither
+    // and are never gated here.
+    throwIfGateActiveForPriority(priority, gateAware);
     const client = await this.checkToken();
     try {
       return await fn(client);
     } catch (error) {
       if (error instanceof HttpError && error.status === 401) {
-        throwIfGateActiveForPriority(priority);
+        throwIfGateActiveForPriority(priority, gateAware);
         logger.warn(
           "Spotify returned 401 with a token that looked valid; forcing one refresh and retrying",
         );
         const refreshedClient = await this.checkToken(true);
-        throwIfGateActiveForPriority(priority);
+        throwIfGateActiveForPriority(priority, gateAware);
         return fn(refreshedClient);
       }
       throw error;
@@ -398,40 +455,150 @@ export class SpotifyAPI {
     return items;
   }
 
-  private async handleAddIdsToPlaylist(id: string, ids: string[]) {
-    const chunks = chunk(ids, 100);
-    for (let i = 0; i < chunks.length; i += 1) {
-      const chk = chunks[i]!;
+  /**
+   * Milliseconds until the shared Spotify 429 rate-limit gate lifts
+   * (0 = no gate). User-facing writes check this first and fail fast
+   * with a clear message instead of spending a call into the limit.
+   */
+  public rateLimitRetryAfterMs(): number {
+    return Math.max(
+      0,
+      spotifyHttpClientFactory.rateLimitedUntil() - Date.now(),
+    );
+  }
 
-      const client = await this.checkToken();
-      await client.post(`/playlists/${id}/tracks`, {
-        data: { uris: chk.map((trackId) => `spotify:track:${trackId}`) },
-      });
+  private async handleAddIdsToPlaylist(
+    id: string,
+    ids: string[],
+    options?: PlaylistWriteOptions,
+  ) {
+    for (const chk of chunk(ids, 100)) {
+      // Feb 2026: POST /playlists/{id}/tracks removed, use /items.
+      // Each chunk re-checks the gate (withAuthRetry + queue
+      // execution), so a gate tripping between chunks stops the rest.
+      await this.withAuthRetry(
+        (client) =>
+          client.post(`/playlists/${encodeURIComponent(id)}/items`, {
+            data: { uris: spotifyTrackUris(chk) },
+            ...playlistQueueOptions(options),
+          }),
+        options?.priority,
+        options?.gateAware,
+      );
     }
   }
 
-  public async addToPlaylist(id: string, ids: string[]) {
-    await this.checkToken();
-    return this.handleAddIdsToPlaylist(id, ids);
+  public async addToPlaylist(
+    id: string,
+    ids: string[],
+    options?: PlaylistWriteOptions,
+  ) {
+    return this.handleAddIdsToPlaylist(id, ids, options);
   }
 
   public async createPlaylist(
     name: string,
     ids: string[],
-    options?: { public?: boolean; description?: string },
+    options?: { public?: boolean; description?: string } & PlaylistWriteOptions,
   ): Promise<SpotifyCreatedPlaylist> {
-    const client = await this.checkToken();
-    const { data } = await client.post(`/me/playlists`, {
-      data: {
-        name,
-        // Defaults preserve the historical behaviour of this method.
-        public: options?.public ?? true,
-        collaborative: false,
-        description: options?.description ?? "",
-      },
-    });
-    await this.handleAddIdsToPlaylist(data.id, ids);
-    return data as SpotifyCreatedPlaylist;
+    const { data } = await this.withAuthRetry(
+      (client) =>
+        client.post(`/me/playlists`, {
+          data: {
+            name,
+            // Defaults preserve the historical behaviour of this method.
+            public: options?.public ?? true,
+            collaborative: false,
+            description: options?.description ?? "",
+          },
+          ...playlistQueueOptions(options),
+        }),
+      options?.priority,
+      options?.gateAware,
+    );
+    const playlist = data as SpotifyCreatedPlaylist;
+    // Persist-before-add hook (see PlaylistWriteOptions.onCreated):
+    // from here on the playlist exists on Spotify whatever happens.
+    await options?.onCreated?.(playlist);
+    await this.handleAddIdsToPlaylist(playlist.id, ids, options);
+    return playlist;
+  }
+
+  /**
+   * Fetch a playlist's details, or null when Spotify says it does not
+   * exist (404: deleted, or private and not ours) or the stored id is
+   * malformed. Other errors (403/429/5xx) propagate.
+   */
+  public async getPlaylist(
+    id: string,
+    options?: PlaylistWriteOptions,
+  ): Promise<SpotifyPlaylistDetails | null> {
+    if (!SPOTIFY_ID.test(id)) {
+      return null;
+    }
+    try {
+      const res = await this.withAuthRetry(
+        (client) =>
+          client.get(
+            `/playlists/${encodeURIComponent(id)}?fields=id,name,public,external_urls,owner(id),items(total)`,
+            playlistQueueOptions(options),
+          ),
+        options?.priority,
+        options?.gateAware,
+      );
+      return res.data as SpotifyPlaylistDetails;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  public async updatePlaylistDetails(
+    id: string,
+    details: { name: string; description: string; public?: boolean },
+    options?: PlaylistWriteOptions,
+  ) {
+    await this.withAuthRetry(
+      (client) =>
+        client.put(`/playlists/${encodeURIComponent(id)}`, {
+          data: {
+            name: details.name,
+            description: details.description,
+            ...(details.public !== undefined ? { public: details.public } : {}),
+          },
+          ...playlistQueueOptions(options),
+        }),
+      options?.priority,
+      options?.gateAware,
+    );
+  }
+
+  /**
+   * Replace a playlist's tracks with exactly `ids` (PUT replaces;
+   * further 100-track chunks append). An empty list clears the playlist.
+   */
+  public async replacePlaylistTracks(
+    id: string,
+    ids: string[],
+    options?: PlaylistWriteOptions,
+  ) {
+    const chunks = chunk(ids, 100);
+    const [first, ...rest] = chunks;
+    // Feb 2026: PUT /playlists/{id}/tracks removed, use /items.
+    await this.withAuthRetry(
+      (client) =>
+        client.put(`/playlists/${encodeURIComponent(id)}/items`, {
+          data: { uris: spotifyTrackUris(first ?? []) },
+          ...playlistQueueOptions(options),
+        }),
+      options?.priority,
+      options?.gateAware,
+    );
+    for (const chk of rest) {
+      await this.handleAddIdsToPlaylist(id, chk, options);
+    }
   }
 
   /**

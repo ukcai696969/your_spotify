@@ -16,6 +16,7 @@ import {
 } from "../../../components/Selectable/Selectable.context";
 import { RightClickable } from "../../../components/RightClickable/RightClickable";
 import { TrackSelectionPopup } from "../../../components/History/Track/TrackSelectionPopup";
+import TopPlaylistButton from "../../shared/TopPlaylistButton";
 import Track from "./Track";
 import TrackHeader from "./Track/TrackHeader";
 import s from "./index.module.css";
@@ -49,7 +50,12 @@ export default function Songs() {
           <TitleCard
             noBorder
             title="Top songs"
-            right={<AddToPlaylist context={context} />}>
+            right={
+              <div className={s.headerActions}>
+                <AddToPlaylist context={context} />
+                <TopPlaylistButton />
+              </div>
+            }>
             <SelectableContextProvider
               selected={selectedTracks}
               setSelected={setSelectedTracks}>

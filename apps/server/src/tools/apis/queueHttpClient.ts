@@ -23,6 +23,15 @@ interface HttpClientRequestConfig {
    * rate limit by its caller.
    */
   deadlineMs?: number;
+  /**
+   * Reject without fetching if the shared 429 gate is active when this
+   * request reaches execution, whatever its priority. For user-facing
+   * writes that must fail fast instead of spending a call into an
+   * active rate limit, without dropping to low priority (which would
+   * queue them behind background enrichment). Low-priority requests
+   * are always gate-checked, flag or not.
+   */
+  respectRateLimitGate?: boolean;
 }
 
 interface HttpClientResponse<T> {
@@ -84,19 +93,30 @@ export class HttpError extends Error {
  * response was received, and callers must not treat it as retryable inline.
  */
 export class QueueDeadlineError extends Error {
-  constructor(message: string) {
+  /**
+   * True when the deadline fired while an attempt was in flight (the
+   * fetch was aborted, so the server may already have acted — e.g. a
+   * playlist create POST may have succeeded with its response lost).
+   * False when it fired while queued / waiting out a 429 requeue, in
+   * which case the request definitely never reached Spotify.
+   */
+  public readonly mayHaveExecuted: boolean;
+
+  constructor(message: string, mayHaveExecuted = false) {
     super(message);
     this.name = "QueueDeadlineError";
+    this.mayHaveExecuted = mayHaveExecuted;
   }
 }
 
 /**
- * A low-priority (background enrichment) request reached execution
- * while the shared 429 rate-limit gate was active, so it was rejected
- * WITHOUT fetching. The gate is re-checked at execution time, not
- * just at enqueue: a request queued before a 429 tripped the gate
- * must not spend a Spotify call into the limit when its turn comes.
- * Normal/high priority (poller, login) are never gate-rejected here.
+ * A gate-aware request (low-priority background enrichment, or any
+ * request with respectRateLimitGate) reached execution while the
+ * shared 429 rate-limit gate was active, so it was rejected WITHOUT
+ * fetching. The gate is re-checked at execution time, not just at
+ * enqueue: a request queued before a 429 tripped the gate must not
+ * spend a Spotify call into the limit when its turn comes. Poller /
+ * login traffic (normal/high, no flag) is never gate-rejected here.
  */
 export class RateLimitGateError extends Error {
   /** Epoch ms until which the gate is active. */
@@ -104,7 +124,7 @@ export class RateLimitGateError extends Error {
 
   constructor(gateUntil: number) {
     super(
-      `Spotify rate-limit gate active until ${new Date(gateUntil).toISOString()}; low-priority request not sent`,
+      `Spotify rate-limit gate active until ${new Date(gateUntil).toISOString()}; gate-aware request not sent`,
     );
     this.name = "RateLimitGateError";
     this.gateUntil = gateUntil;
@@ -251,6 +271,7 @@ export class QueuedHttpClient {
           clearTimeout(queueItem.requeueTimer);
           queueItem.requeueTimer = null;
         }
+        const mayHaveExecuted = queueItem.abortController !== null;
         queueItem.abortController?.abort();
         const deadlineMs = config.deadlineMs ?? REQUEST_DEADLINE_MS;
         logger.warn(
@@ -259,6 +280,7 @@ export class QueuedHttpClient {
         queueItem.reject(
           new QueueDeadlineError(
             `Spotify request timed out after ${deadlineMs}ms in queue: ${config.method} ${config.url}`,
+            mayHaveExecuted,
           ),
         );
       }, config.deadlineMs ?? REQUEST_DEADLINE_MS);
@@ -325,11 +347,12 @@ export class QueuedHttpClient {
     }
 
     // Gate re-check at execution (blocker: enqueue-time checks go
-    // stale while a low-priority request waits behind the poller; a
-    // 429 in the meantime must stop it fetching). Poller/login
-    // priorities are unaffected.
+    // stale while a request waits in the queue; a 429 in the meantime
+    // must stop a gate-aware request fetching). Poller/login traffic
+    // (normal/high without the flag) is unaffected.
     if (
-      queueItem.config.priority === "low" &&
+      (queueItem.config.priority === "low" ||
+        queueItem.config.respectRateLimitGate) &&
       this.queueState.rateLimitedUntil > Date.now()
     ) {
       queueItem.reject(
