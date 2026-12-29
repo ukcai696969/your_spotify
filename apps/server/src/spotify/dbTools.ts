@@ -263,7 +263,7 @@ const isDuplicateKeyError = (error: unknown) =>
  * abort the rest of the batch, and — before the try/finally in
  * storeIterationOfLoop — leak the write lock and stall ingestion forever.
  */
-async function createIgnoringDuplicates<T extends { id: string }>(
+export async function createIgnoringDuplicates<T extends { id: string }>(
   model: { create: (doc: T) => Promise<unknown> },
   docs: T[] | undefined,
   label: string,

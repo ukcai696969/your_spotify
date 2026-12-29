@@ -6,9 +6,11 @@ import {
   getImporterState,
   getUserImporterState,
 } from "../database/queries/importer";
+import { getEnrichmentStatus } from "../spotify/enrichment";
 import {
   canUserImport,
   cleanupImport,
+  cleanupUploadFiles,
   runImporter,
 } from "../tools/importers/importer";
 import { ImporterStateType } from "../tools/importers/types";
@@ -40,6 +42,11 @@ router.post(
     }
 
     if (!canUserImport(user._id.toString())) {
+      // Multer already wrote the uploads to /tmp; rejecting without
+      // removing them leaks the files.
+      await cleanupUploadFiles(
+        (files as Express.Multer.File[]).map((f) => f.path),
+      );
       res.status(400).send({ code: "ALREADY_IMPORTING" });
       return;
     }
@@ -75,6 +82,11 @@ router.post(
     }
 
     if (!canUserImport(user._id.toString())) {
+      // Multer already wrote the uploads to /tmp; rejecting without
+      // removing them leaks the files.
+      await cleanupUploadFiles(
+        (files as Express.Multer.File[]).map((f) => f.path),
+      );
       res.status(400).send({ code: "ALREADY_IMPORTING" });
       return;
     }
@@ -154,4 +166,10 @@ router.get("/imports", logged, async (req, res) => {
 
   const state = await getUserImporterState(user._id.toString());
   res.status(200).send(state);
+});
+
+router.get("/import/enrichment-status", logged, async (req, res) => {
+  const { user } = req as LoggedRequest;
+  const status = await getEnrichmentStatus(user._id.toString());
+  res.status(200).send(status);
 });

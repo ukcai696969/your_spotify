@@ -3,7 +3,7 @@ import { HTMLProps, SpotifyImage } from "../../services/types";
 import s from "./index.module.css";
 
 interface IdealImageProps extends HTMLProps<"img"> {
-  images: SpotifyImage[] | null;
+  images: SpotifyImage[] | null | undefined;
   size: number;
 }
 
@@ -16,7 +16,7 @@ export default function IdealImage({
     <img
       className={s.image}
       alt="cover"
-      src={images ? getAtLeastImage(images, size) : "no_data.png"}
+      src={getAtLeastImage(images, size)}
       height={size}
       width={size}
       {...other}

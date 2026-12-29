@@ -6,8 +6,90 @@ import { SpotifyArtist } from "../../database/schemas/artist";
 import { SpotifyTrack } from "../../database/schemas/track";
 import { logger } from "../logger";
 import { chunk, wait } from "../misc";
-import { spotifyProvider } from "../oauth/Provider";
-import { HttpError, QueueDeadlineError } from "./queueHttpClient";
+import { spotifyProvider, SpotifyTokenEndpointError } from "../oauth/Provider";
+import { spotifyHttpClientFactory } from "./queuedHttpClient.providers";
+import {
+  HttpError,
+  QueueDeadlineError,
+  RateLimitGateError,
+  RequestPriority,
+} from "./queueHttpClient";
+
+/**
+ * The stored credentials for this user cannot produce a usable access
+ * token (no refresh token, no Spotify id, refresh rejected e.g.
+ * invalid_grant). Distinct from transient/rate-limit failures so
+ * background work can skip this user (with a cooldown) and try another
+ * candidate instead of wedging on the first broken account forever.
+ */
+export class SpotifyAuthError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SpotifyAuthError";
+  }
+}
+
+/**
+ * Token refresh failed transiently (429 / 5xx / network / malformed
+ * response from the token endpoint). The stored refresh token may be
+ * perfectly good: background work must back off globally and must NOT
+ * put this user in per-user auth cooldown or try to burn through the
+ * candidate list against a struggling token endpoint.
+ */
+export class SpotifyTransientTokenError extends Error {
+  public readonly status?: number;
+  public readonly code?: string;
+  public readonly retryAfterMs?: number;
+
+  constructor(
+    message: string,
+    options: { status?: number; code?: string; retryAfterMs?: number } = {},
+  ) {
+    super(message);
+    this.name = "SpotifyTransientTokenError";
+    this.status = options.status;
+    this.code = options.code;
+    this.retryAfterMs = options.retryAfterMs;
+  }
+}
+
+const SPOTIFY_ID = /^[0-9A-Za-z]{22}$/;
+
+/**
+ * Batch endpoints take a comma-joined id list in the query string.
+ * Validate every id's format and encode each one before joining, so a
+ * malformed id can never smuggle extra query parameters or poison the
+ * whole batch request shape. Callers park/filter invalid ids first;
+ * reaching here with one is a programming error.
+ */
+/**
+ * Refuse to spend a Spotify call while the shared rate-limit gate is
+ * active. Enrichment checks the gate before every (sub-)call; this is
+ * the same check at the batch-method level so chunk loops and any
+ * future caller are covered too.
+ */
+const throwIfRateLimitGateActive = () => {
+  const gateUntil = spotifyHttpClientFactory.rateLimitedUntil();
+  if (gateUntil > Date.now()) {
+    throw new RateLimitGateError(gateUntil);
+  }
+};
+
+/** Low-priority work only: never gate the poller or login paths. */
+const throwIfGateActiveForPriority = (priority?: RequestPriority) => {
+  if (priority === "low") {
+    throwIfRateLimitGateActive();
+  }
+};
+
+const batchIdsParam = (ids: string[]) => {
+  for (const id of ids) {
+    if (!SPOTIFY_ID.test(id)) {
+      throw new Error(`Invalid Spotify id passed to batch lookup: ${id}`);
+    }
+  }
+  return ids.map((id) => encodeURIComponent(id)).join(",");
+};
 
 export interface SpotifyMe {
   id: string;
@@ -105,57 +187,151 @@ export async function retryImportLookup<T>(
 export class SpotifyAPI {
   constructor(private readonly userId: string) {}
 
+  /**
+   * In-flight token refresh per user, shared across every SpotifyAPI
+   * instance (poller, enrichment worker, routes). Spotify may rotate
+   * the refresh token on refresh: two concurrent refreshes with the
+   * same stored token can leave the loser holding a dead token and
+   * overwrite the winner's stored credentials. Single-flight makes
+   * concurrent callers share one refresh and its result.
+   */
+  private static refreshInFlight = new Map<string, Promise<string>>();
+
   private async checkToken(forceRefresh = false) {
     const user = await getUserFromField(
       "_id",
       new Types.ObjectId(this.userId),
       true,
     );
-    let access: string | null | undefined = user?.accessToken;
     if (!user) {
-      throw new Error("User not found");
+      throw new SpotifyAuthError("User not found");
     }
     if (!user.spotifyId) {
-      throw new Error("User has no spotify id");
+      throw new SpotifyAuthError("User has no spotify id");
     }
     // Refresh the token if it expires in less than two minutes (1000ms * 120),
     // or when forced after a 401 (revoked/rotated token whose stored expiry
     // still looks valid — previously that 401 repeated every poll forever).
-    if (forceRefresh || Date.now() > user.expiresIn - 1000 * 120) {
+    const needsRefresh =
+      forceRefresh || Date.now() > user.expiresIn - 1000 * 120;
+    if (!needsRefresh && user.accessToken) {
+      return spotifyProvider.getHttpClient(user.accessToken);
+    }
+    const access = await this.refreshSingleFlight(
+      user.accessToken,
+      forceRefresh,
+    );
+    if (access) {
+      return spotifyProvider.getHttpClient(access);
+    }
+    throw new SpotifyAuthError("Could not get any access token");
+  }
+
+  private refreshSingleFlight(
+    seenAccessToken: string | null | undefined,
+    forceRefresh: boolean,
+  ): Promise<string> {
+    const existing = SpotifyAPI.refreshInFlight.get(this.userId);
+    if (existing) {
+      return existing;
+    }
+    const flight = (async (): Promise<string> => {
+      // Re-read the stored credentials after acquiring the flight:
+      // another caller may have refreshed (and rotated the refresh
+      // token) between our first read and now, in which case the
+      // stored access token is already fresh and refreshing again
+      // with a stale view is exactly the rotation race to avoid.
+      const user = await getUserFromField(
+        "_id",
+        new Types.ObjectId(this.userId),
+        true,
+      );
+      if (!user) {
+        throw new SpotifyAuthError("User not found");
+      }
+      if (!user.spotifyId) {
+        throw new SpotifyAuthError("User has no spotify id");
+      }
+      const storedIsFresh =
+        Boolean(user.accessToken) && Date.now() <= user.expiresIn - 1000 * 120;
+      if (storedIsFresh && !forceRefresh) {
+        return user.accessToken!;
+      }
+      if (
+        storedIsFresh &&
+        forceRefresh &&
+        user.accessToken !== seenAccessToken
+      ) {
+        // Someone refreshed since the caller read the token that got
+        // the 401; the stored one is a different, fresh token.
+        return user.accessToken!;
+      }
       const token = user.refreshToken;
       if (!token) {
         logger.error(
           `Spotify token refresh impossible for ${user.username}: no refresh token stored, user must log in again`,
         );
-        throw new Error("User has no refresh token");
+        throw new SpotifyAuthError("User has no refresh token");
       }
       let infos;
       try {
         infos = await spotifyProvider.refresh(token);
       } catch (error) {
-        const detail =
-          error instanceof HttpError
-            ? `HTTP ${error.status}: ${error.body.slice(0, 200)}`
-            : error instanceof Error
-              ? error.message
-              : String(error);
-        logger.error(
-          `Spotify token refresh FAILED for ${user.username} (${detail}). If this is invalid_grant, the refresh token is dead and the user must log in again; polling will keep failing until then.`,
+        // Classify from the typed status/code, never the message:
+        // only invalid_grant / 400 / 401 mean the refresh token is
+        // dead. 429 / 5xx / network / malformed responses are
+        // transient — misclassifying them as dead credentials put
+        // healthy users into auth cooldown and burned through every
+        // candidate against a struggling token endpoint.
+        if (error instanceof SpotifyTokenEndpointError) {
+          const dead =
+            error.code === "invalid_grant" ||
+            error.status === 400 ||
+            error.status === 401;
+          if (dead) {
+            logger.error(
+              `Spotify token refresh FAILED for ${user.username} (HTTP ${error.status}${error.code ? ` ${error.code}` : ""}): the refresh token is dead and the user must log in again; polling will keep failing until then.`,
+            );
+            throw new SpotifyAuthError(
+              `Spotify token refresh failed for ${user.username}: HTTP ${error.status} ${error.code ?? ""}`.trim(),
+            );
+          }
+          logger.warn(
+            `Spotify token refresh transiently failed for ${user.username} (HTTP ${error.status}${error.code ? ` ${error.code}` : ""}${error.retryAfterMs ? `, Retry-After ${error.retryAfterMs}ms` : ""}); credentials not treated as dead, backing off`,
+          );
+          throw new SpotifyTransientTokenError(
+            `Spotify token refresh transiently failed for ${user.username}: HTTP ${error.status} ${error.code ?? ""}`.trim(),
+            {
+              status: error.status,
+              code: error.code,
+              retryAfterMs: error.retryAfterMs,
+            },
+          );
+        }
+        // Untyped failure (programming/DB-adjacent): treat as
+        // transient rather than condemning the credential.
+        logger.warn(
+          `Spotify token refresh failed for ${user.username} with an untyped error; treating as transient`,
+          error,
         );
-        throw error;
+        throw new SpotifyTransientTokenError(
+          `Spotify token refresh transiently failed for ${user.username}: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        );
       }
-
       await storeInUser("_id", user._id, infos);
       logger.info(
         `Refreshed token for ${user.username}${infos.refreshToken ? " (refresh token rotated)" : ""}`,
       );
-      access = infos.accessToken;
-    }
-    if (access) {
-      return spotifyProvider.getHttpClient(access);
-    } else {
-      throw new Error("Could not get any access token");
-    }
+      return infos.accessToken;
+    })();
+    SpotifyAPI.refreshInFlight.set(this.userId, flight);
+    return flight.finally(() => {
+      if (SpotifyAPI.refreshInFlight.get(this.userId) === flight) {
+        SpotifyAPI.refreshInFlight.delete(this.userId);
+      }
+    });
   }
 
   /**
@@ -164,16 +340,26 @@ export class SpotifyAPI {
    */
   private async withAuthRetry<T>(
     fn: (client: Awaited<ReturnType<SpotifyAPI["checkToken"]>>) => Promise<T>,
+    priority?: RequestPriority,
   ): Promise<T> {
+    // Low-priority: check the gate before spending even a token
+    // refresh, and again before the 401 auth-retry call — the gate
+    // may have tripped (another request's 429) while this request
+    // was queued/in flight. The queue re-checks at execution too.
+    // Poller/login priorities pass no/low-less priority and are
+    // never gated here.
+    throwIfGateActiveForPriority(priority);
     const client = await this.checkToken();
     try {
       return await fn(client);
     } catch (error) {
       if (error instanceof HttpError && error.status === 401) {
+        throwIfGateActiveForPriority(priority);
         logger.warn(
           "Spotify returned 401 with a token that looked valid; forcing one refresh and retrying",
         );
         const refreshedClient = await this.checkToken(true);
+        throwIfGateActiveForPriority(priority);
         return fn(refreshedClient);
       }
       throw error;
@@ -300,6 +486,91 @@ export class SpotifyAPI {
       tracks.push(track);
     }
     return tracks;
+  }
+
+  /**
+   * Real batch lookup: GET /tracks?ids= (max 100 ids per call), used by
+   * the deferred-enrichment worker. Unlike getTracks above (one call
+   * per id, kept for existing callers' error semantics), this returns
+   * an array aligned with the input where a track Spotify no longer
+   * knows is `null`, and HTTP errors propagate untouched: 429 / queue
+   * deadline / 403 mean "back off", a 400 means a poison id in the
+   * batch. Callers must pass strictly validated ids.
+   */
+  async getTracksBatch(
+    spotifyIds: string[],
+    options: { priority?: RequestPriority } = {},
+  ): Promise<(SpotifyTrack | null)[]> {
+    // Background enrichment is the only caller: low priority so it
+    // always yields to the poller, a long queue deadline so yielding
+    // does not kill it, and no in-queue 429 retries (the rate-limit
+    // gate + worker backoff own that, without competing retries).
+    const priority = options.priority ?? "low";
+    const tracks: (SpotifyTrack | null)[] = [];
+    for (const ids of chunk(spotifyIds, 100)) {
+      if (ids.length === 0) {
+        continue;
+      }
+      throwIfGateActiveForPriority(priority);
+      const res = await this.withAuthRetry(
+        (client) =>
+          client.get(`/tracks?ids=${batchIdsParam(ids)}`, {
+            priority,
+            deadlineMs: priority === "low" ? 5 * 60 * 1000 : undefined,
+            retry429MaxAttempts: priority === "low" ? 0 : undefined,
+          }),
+        priority,
+      );
+      const batch = (res.data as { tracks?: unknown })?.tracks;
+      if (!Array.isArray(batch)) {
+        throw new Error(
+          `Unexpected /tracks batch response shape: ${JSON.stringify(res.data)?.slice(0, 200)}`,
+        );
+      }
+      // Spotify aligns the response with the requested ids; pad/truncate
+      // defensively so index i always means ids[i].
+      for (let i = 0; i < ids.length; i += 1) {
+        tracks.push((batch[i] as SpotifyTrack | null) ?? null);
+      }
+    }
+    return tracks;
+  }
+
+  /**
+   * Real batch lookup: GET /artists?ids= (max 50 ids per call).
+   * Same alignment/null/error contract as getTracksBatch.
+   */
+  async getArtistsBatch(
+    spotifyIds: string[],
+    options: { priority?: RequestPriority } = {},
+  ): Promise<(SpotifyArtist | null)[]> {
+    const priority = options.priority ?? "low";
+    const artists: (SpotifyArtist | null)[] = [];
+    for (const ids of chunk(spotifyIds, 50)) {
+      if (ids.length === 0) {
+        continue;
+      }
+      throwIfGateActiveForPriority(priority);
+      const res = await this.withAuthRetry(
+        (client) =>
+          client.get(`/artists?ids=${batchIdsParam(ids)}`, {
+            priority,
+            deadlineMs: priority === "low" ? 5 * 60 * 1000 : undefined,
+            retry429MaxAttempts: priority === "low" ? 0 : undefined,
+          }),
+        priority,
+      );
+      const batch = (res.data as { artists?: unknown })?.artists;
+      if (!Array.isArray(batch)) {
+        throw new Error(
+          `Unexpected /artists batch response shape: ${JSON.stringify(res.data)?.slice(0, 200)}`,
+        );
+      }
+      for (let i = 0; i < ids.length; i += 1) {
+        artists.push((batch[i] as SpotifyArtist | null) ?? null);
+      }
+    }
+    return artists;
   }
 
   async getAlbum(id: string) {

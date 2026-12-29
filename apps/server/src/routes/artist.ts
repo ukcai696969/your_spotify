@@ -17,6 +17,7 @@ import {
   getRankOf,
   ItemType,
 } from "../database";
+import { syntheticArtistId } from "../spotify/synthetic";
 import { isLoggedOrGuest, logged, validate } from "../tools/middleware";
 import { LoggedRequest } from "../tools/types";
 
@@ -95,8 +96,9 @@ const search = z.object({ query: z.string().min(3).max(64) });
 
 router.get("/search/:query", isLoggedOrGuest, async (req, res) => {
   const { query } = validate(req.params, search);
+  const { user } = req as LoggedRequest;
 
-  const results = await searchArtist(query);
+  const results = await searchArtist(query, user._id.toString());
   res.status(200).send(results);
 });
 
@@ -117,5 +119,17 @@ router.post("/unblacklist/:id", logged, async (req, res) => {
 
   await unblacklistArtist(user._id.toString(), id);
   await unblacklistByArtist(user._id.toString(), id);
+  // Also pull the name-derived synthetic entry: while synthetic
+  // tracks of this artist exist both entries are kept, and leaving
+  // the synthetic one behind would resurrect the blacklist on the
+  // next file-first import (and its merge would re-add the real id).
+  const [artist] = await getArtists([id]);
+  if (artist?.name) {
+    const syntheticId = syntheticArtistId(artist.name);
+    if (syntheticId !== id) {
+      await unblacklistArtist(user._id.toString(), syntheticId);
+      await unblacklistByArtist(user._id.toString(), syntheticId);
+    }
+  }
   res.status(204).end();
 });

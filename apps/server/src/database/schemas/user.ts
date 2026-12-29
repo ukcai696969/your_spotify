@@ -56,7 +56,7 @@ export const UserSchema = new Schema<User>(
         enum: ["follow", "dark", "light"],
         default: "follow",
       },
-      blacklistedArtists: [{ type: String }],
+      blacklistedArtists: { type: [String], index: true },
       timezone: { type: String, default: undefined, required: false },
       dateFormat: { type: String, required: true },
     },

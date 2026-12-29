@@ -3,6 +3,7 @@ import http from "http";
 import { app } from "../app";
 import { checkBlacklistConsistency, connect } from "../database";
 import { fixRunningImportsAtStart } from "../database/queries/importer";
+import { startEnrichmentWorker } from "../spotify/enrichment";
 import { dbLoop } from "../spotify/looper";
 import { startDiscordRecapScheduler } from "../tools/discordRecap";
 import { get, getWithDefault } from "../tools/env";
@@ -57,6 +58,9 @@ export function startServer() {
         );
       }
       dbLoop().catch(logger.error);
+      // Deferred enrichment of file-first imports; single-flight and
+      // gate-aware, queue persisted as synthetic flags in Mongo.
+      startEnrichmentWorker();
       startDiscordRecapScheduler();
     })
     .catch(console.error);

@@ -7,8 +7,40 @@ import { getGroupByDateProjection, getGroupingByTimeSplit } from "./statsTools";
 export const getArtists = (artistIds: string[]) =>
   ArtistModel.find({ id: { $in: artistIds } });
 
-export const searchArtist = (str: string) =>
-  ArtistModel.find({ name: { $regex: diacriticInsensitiveRegex(str) } });
+/**
+ * Search artists by name. Synthetic import placeholders
+ * (`import1-artist-…`) are only returned to a viewer who actually has
+ * plays of them, so one user's file-first import does not pollute
+ * every other user's search with duplicate placeholder artists.
+ */
+export const searchArtist = async (str: string, ownerId?: string) => {
+  const results = await ArtistModel.find({
+    name: { $regex: diacriticInsensitiveRegex(str) },
+  });
+  const syntheticIds = results
+    .map((artist) => artist.id)
+    .filter((id) => id.startsWith("import1-"));
+  if (syntheticIds.length === 0) {
+    return results;
+  }
+  if (!ownerId) {
+    return results.filter((artist) => !artist.id.startsWith("import1-"));
+  }
+  const [byPrimary, byArtistIds] = await Promise.all([
+    InfosModel.distinct("primaryArtistId", {
+      owner: ownerId,
+      primaryArtistId: { $in: syntheticIds },
+    }),
+    InfosModel.distinct("artistIds", {
+      owner: ownerId,
+      artistIds: { $in: syntheticIds },
+    }),
+  ]);
+  const owned = new Set([...byPrimary, ...byArtistIds]);
+  return results.filter(
+    (artist) => !artist.id.startsWith("import1-") || owned.has(artist.id),
+  );
+};
 
 export const getArtistInfos = (artistId: string) => [
   {

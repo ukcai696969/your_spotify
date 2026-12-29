@@ -18,6 +18,8 @@ export interface Album {
   release_date_precision: string;
   type: string;
   uri: string;
+  /** True for a synthetic import album (`import1-album-<hash>`). */
+  synthetic?: boolean;
 }
 
 export type SpotifyAlbum = Omit<Album, "artists"> & {
@@ -40,6 +42,7 @@ export const AlbumSchema = new Schema<Album>(
     release_date_precision: String,
     type: String,
     uri: String,
+    synthetic: { type: Boolean, index: true },
   },
   { toJSON: { virtuals: true }, toObject: { virtuals: true } },
 );

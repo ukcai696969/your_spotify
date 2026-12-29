@@ -1,10 +1,12 @@
-import { readFile, unlink } from "fs/promises";
+import { readFile, rm } from "fs/promises";
 
+import { Types } from "mongoose";
 import { z } from "zod";
 
 import {
   addTrackIdsToUser,
   getCloseTrackIds,
+  getUserFromField,
   storeFirstListenedAtIfLess,
 } from "../../database";
 import { setImporterStateCurrent } from "../../database/queries/importer";
@@ -15,23 +17,42 @@ import {
   getTracksAlbumsArtists,
   storeTrackAlbumArtist,
 } from "../../spotify/dbTools";
+import { mergeSyntheticTracksFromPayload } from "../../spotify/enrichment";
+import { MAX_FUTURE_SKEW_MS, MIN_PLAYED_AT_MS } from "../../spotify/synthetic";
 import { retryImportLookup, SpotifyAPI } from "../apis/spotifyApi";
 import { logger } from "../logger";
-import { beforeParenthesis, minOfArray, removeDiacritics } from "../misc";
-import { Unpack } from "../types";
+import { beforeParenthesis, removeDiacritics } from "../misc";
 import { getFromCache, setToCache, SpotifyTrackCacheItem } from "./cache";
 import { HistoryImporter, PrivacyImporterState } from "./types";
 
-const privacyFileSchema = z.array(
-  z.object({
-    endTime: z.string(),
-    artistName: z.string(),
-    trackName: z.string(),
-    msPlayed: z.number(),
-  }),
-);
+const privacyRowSchema = z.object({
+  endTime: z.string(),
+  artistName: z.string(),
+  trackName: z.string(),
+  msPlayed: z.number(),
+});
 
-export type PrivacyItem = Unpack<z.infer<typeof privacyFileSchema>>;
+export type PrivacyItem = z.infer<typeof privacyRowSchema>;
+
+/**
+ * Parse a privacy-export endTime ("YYYY-MM-DD HH:mm", UTC) with the
+ * same sanity window as the Extended-history importer. A corrupt
+ * endTime must skip its row: an Invalid Date stored (or fed to the
+ * dedup query / firstListenedAt) wedges the import and poisons
+ * stats, and a future-dated row is fabricated/corrupt, not a play.
+ */
+export function parsePrivacyEndTime(endTime: string): Date | null {
+  const parsed = new Date(`${endTime.trim()}Z`);
+  const ms = parsed.getTime();
+  if (
+    Number.isNaN(ms) ||
+    ms < MIN_PLAYED_AT_MS ||
+    ms > Date.now() + MAX_FUTURE_SKEW_MS
+  ) {
+    return null;
+  }
+  return parsed;
+}
 
 export class PrivacyImporter implements HistoryImporter<"privacy"> {
   private id: string;
@@ -65,6 +86,23 @@ export class PrivacyImporter implements HistoryImporter<"privacy"> {
   };
 
   storeItems = async (userId: string, items: RecentlyPlayedTrack[]) => {
+    // Search results are full payloads: merge any track that is still
+    // a synthetic file-first placeholder, no extra Spotify call.
+    await mergeSyntheticTracksFromPayload(items.map((it) => it.track)).catch(
+      (error) =>
+        logger.error(
+          "Synthetic-track payload merge failed; enrichment worker will retry",
+          error,
+        ),
+    );
+    const owner = await getUserFromField(
+      "_id",
+      new Types.ObjectId(this.userId),
+      false,
+    ).catch(() => null);
+    const blacklistedArtists = new Set(
+      owner?.settings?.blacklistedArtists ?? [],
+    );
     const { tracks, albums, artists } = await getTracksAlbumsArtists(
       userId,
       items.map((it) => it.track),
@@ -77,18 +115,18 @@ export class PrivacyImporter implements HistoryImporter<"privacy"> {
       this.userId.toString(),
       items.map((item) => ({
         trackId: item.track.id,
-        date: new Date(`${item.played_at}Z`),
+        date: new Date(item.played_at),
       })),
       60,
     );
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i]!;
-      const date = new Date(`${item.played_at}Z`);
+      const date = new Date(item.played_at);
       const duplicate = duplicates[i];
       const currentImportDuplicate = finalInfos.find(
         (e) =>
           e.id === item.track.id &&
-          Math.abs(e.played_at.getTime() - date.getTime()) <= 60 * 1000,
+          Math.abs(e.played_at.getTime() - date.getTime()) < 60 * 1000,
       );
       if (duplicate || currentImportDuplicate) {
         logger.info(
@@ -107,6 +145,9 @@ export class PrivacyImporter implements HistoryImporter<"privacy"> {
         albumId: item.track.album.id,
         artistIds: item.track.artists.map((e) => e.id),
         durationMs: item.track.duration_ms,
+        ...(blacklistedArtists.has(primaryArtist.id)
+          ? { blacklistedBy: "artist" as const }
+          : {}),
       });
     }
     // Store the plays BEFORE advancing the resume point: if storing
@@ -114,34 +155,55 @@ export class PrivacyImporter implements HistoryImporter<"privacy"> {
     // and resume reprocesses this batch; dedup drops anything that did
     // land. The old order could skip this batch forever.
     await addTrackIdsToUser(this.userId.toString(), finalInfos);
-    await setImporterStateCurrent(this.id, this.currentItem + 1);
-    const min = minOfArray(finalInfos, (info) => info.played_at.getTime());
-    if (min) {
-      const minInfo = finalInfos[min.minIndex];
-      if (minInfo) {
-        await storeFirstListenedAtIfLess(this.userId, minInfo.played_at);
-      }
+    // firstListenedAt from ALL items in the batch, accepted and
+    // duplicates alike, before advancing the resume point (see
+    // full_privacy): an all-duplicate resume batch must still repair
+    // it. Dates were validated per-row in run().
+    const itemTimes = items
+      .map((item) => new Date(item.played_at).getTime())
+      .filter((ms) => Number.isFinite(ms));
+    if (itemTimes.length > 0) {
+      await storeFirstListenedAtIfLess(
+        this.userId,
+        new Date(Math.min(...itemTimes)),
+      );
     }
+    await setImporterStateCurrent(this.id, this.currentItem + 1);
   };
 
-  initWithJSONContent = async (content: any[]) => {
-    const value = privacyFileSchema.safeParse(content);
-    if (value.success) {
-      this.elements = value.data;
-      return content;
+  initWithJSONContent = async (content: unknown[]) => {
+    // Per-row safeParse: one corrupt row does not fail the whole file.
+    const elements: PrivacyItem[] = [];
+    let invalid = 0;
+    for (const row of content) {
+      const value = privacyRowSchema.safeParse(row);
+      if (value.success) {
+        elements.push(value.data);
+      } else {
+        invalid += 1;
+      }
     }
-    logger.error(
-      "If you submitted the right files and this error comes up, please open an issue with the following logs at https://github.com/Yooooomi/your_spotify",
-      JSON.stringify(value.error.issues, null, " "),
-    );
-    return null;
+    if (invalid > 0) {
+      logger.warn(
+        `Privacy import: skipped ${invalid} invalid row(s) of ${content.length}`,
+      );
+    }
+    if (content.length > 0 && elements.length === 0) {
+      logger.error("Privacy import: no valid rows at all — wrong file type?");
+      return null;
+    }
+    this.elements = elements;
+    return content;
   };
 
   initWithFiles = async (filePaths: string[]) => {
     const files = await Promise.all(filePaths.map((f) => readFile(f)));
     const filesContent = files.map((f) => JSON.parse(f.toString()));
 
-    const totalContent = filesContent.reduce<PrivacyItem[]>((acc, curr) => {
+    const totalContent = filesContent.reduce<unknown[]>((acc, curr) => {
+      if (!Array.isArray(curr)) {
+        throw new Error("Privacy history file is not a JSON array of plays");
+      }
       acc.push(...curr);
       return acc;
     }, []);
@@ -198,6 +260,13 @@ export class PrivacyImporter implements HistoryImporter<"privacy"> {
     for (let i = this.currentItem; i < this.elements.length; i += 1) {
       this.currentItem = i;
       const content = this.elements[i]!;
+      const playedAt = parsePrivacyEndTime(content.endTime);
+      if (!playedAt || !Number.isFinite(content.msPlayed)) {
+        logger.warn(
+          `Privacy import: skipping row with corrupt endTime/msPlayed (${content.endTime}, ${content.msPlayed}) for ${content.trackName} - ${content.artistName}`,
+        );
+        continue;
+      }
       if (content.msPlayed < 30 * 1000) {
         // If track was played for less than 30 seconds
         logger.info(
@@ -235,7 +304,7 @@ export class PrivacyImporter implements HistoryImporter<"privacy"> {
       logger.info(
         `Adding ${item.track.name} - ${item.track.artists[0]?.name} from data (${i}/${this.elements.length})`,
       );
-      items.push({ track: item.track, played_at: content.endTime });
+      items.push({ track: item.track, played_at: playedAt.toISOString() });
       if (items.length >= 20) {
         await this.storeItems(this.userId, items);
         items = [];
@@ -249,6 +318,15 @@ export class PrivacyImporter implements HistoryImporter<"privacy"> {
   };
 
   cleanup = async (filePaths: string[]) => {
-    await Promise.all(filePaths.map((f) => unlink(f)));
+    // Idempotent: rm force + per-file catch.
+    await Promise.all(
+      filePaths.map(async (f) => {
+        try {
+          await rm(f, { force: true });
+        } catch (error) {
+          logger.warn(`Failed to remove import upload ${f}`, error);
+        }
+      }),
+    );
   };
 }

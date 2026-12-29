@@ -134,7 +134,7 @@ const trackLabel = (stats: TrackPlayStats) => {
 
 export function recapToDiscordPayload(recap: WeeklyRecap) {
   const range = `${recap.start.slice(0, 10)} to ${recap.end.slice(0, 10)}`;
-  const thumbnail = recap.topTrack?.track.album?.images[0]?.url;
+  const thumbnail = recap.topTrack?.track.album?.images?.[0]?.url;
   return {
     username: "YourSpotify",
     embeds: [

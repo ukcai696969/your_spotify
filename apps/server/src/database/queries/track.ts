@@ -7,10 +7,34 @@ import { getGroupByDateProjection, getGroupingByTimeSplit } from "./statsTools";
 export const getTracks = (tracksId: string[]) =>
   TrackModel.find({ id: { $in: tracksId } });
 
-export const searchTrack = (str: string) =>
-  TrackModel.find({ name: { $regex: diacriticInsensitiveRegex(str) } })
+/**
+ * Search tracks by name. A still-synthetic track (file-first import,
+ * not yet enriched) is only returned to a viewer who has plays of it;
+ * once enriched it is a normal catalogue track for everyone.
+ */
+export const searchTrack = async (str: string, ownerId?: string) => {
+  const results = await TrackModel.find({
+    name: { $regex: diacriticInsensitiveRegex(str) },
+  })
     .populate("full_album")
     .populate("full_artists");
+  const syntheticIds = results
+    .filter((track) => track.synthetic)
+    .map((track) => track.id);
+  if (syntheticIds.length === 0) {
+    return results;
+  }
+  if (!ownerId) {
+    return results.filter((track) => !track.synthetic);
+  }
+  const owned = new Set(
+    await InfosModel.distinct("id", {
+      owner: ownerId,
+      id: { $in: syntheticIds },
+    }),
+  );
+  return results.filter((track) => !track.synthetic || owned.has(track.id));
+};
 
 export const getTrackListenedCount = (user: User, trackId: string) =>
   InfosModel.where({ owner: user._id, id: trackId }).countDocuments();
@@ -76,7 +100,9 @@ export const unblacklistByArtist = async (userId: string, artistId: string) => {
   await InfosModel.updateMany(
     {
       owner: userId,
-      id: { $in: trackIds },
+      // Track linkage and info linkage can differ mid-enrichment
+      // (synthetic vs real ids); match either.
+      $or: [{ id: { $in: trackIds } }, { primaryArtistId: artistId }],
       blacklistedBy: { $elemMatch: { $eq: "artist" } },
     },
     { $pull: { blacklistedBy: "artist" } },
@@ -91,7 +117,10 @@ export const blacklistByArtist = async (userId: string, artistId: string) => {
   const tracks = await TrackModel.find({ "artists.0": artistId });
   const trackIds = tracks.map((t) => t.id);
   return InfosModel.updateMany(
-    { owner: userId, id: { $in: trackIds } },
+    {
+      owner: userId,
+      $or: [{ id: { $in: trackIds } }, { primaryArtistId: artistId }],
+    },
     { $addToSet: { blacklistedBy: "artist" } },
   );
 };

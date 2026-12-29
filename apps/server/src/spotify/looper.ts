@@ -16,6 +16,7 @@ import { getWithDefault } from "../tools/env";
 import { logger } from "../tools/logger";
 import { wait } from "../tools/misc";
 import { getTracksAlbumsArtists, storeIterationOfLoop } from "./dbTools";
+import { mergeSyntheticTracksFromPayload } from "./enrichment";
 
 // In-loop retries are only for transient failures (network / Spotify 5xx).
 // The next poll (POLL_INTERVAL_SECONDS, default 60s) is the real retry, so
@@ -217,6 +218,17 @@ export const refreshUser = async (
 
   const iterationTimestamp = Date.now();
   const spotifyTracks = items.map((e) => e.track).filter(Boolean);
+  // File-first imports leave synthetic tracks in the DB; a play of one
+  // arriving here carries the full real payload, so merge it in place
+  // with no extra Spotify call for that track (simplified artists
+  // queue for the enrichment worker). Best-effort: the worker is the
+  // backstop, and ingestion must not fail because a merge did.
+  await mergeSyntheticTracksFromPayload(spotifyTracks).catch((error) =>
+    logger.error(
+      `[${user.username}]: synthetic-track payload merge failed; enrichment worker will retry`,
+      error,
+    ),
+  );
   const { tracks, albums, artists } = await getTracksAlbumsArtists(
     user._id.toString(),
     spotifyTracks,

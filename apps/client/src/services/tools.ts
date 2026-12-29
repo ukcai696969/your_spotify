@@ -4,11 +4,17 @@ const NO_DATA_IMAGE = "/no_data_faded.png";
 const PIXEL_RATIO = window.devicePixelRatio ?? 1;
 
 export const getImage = (value: Artist | Album | undefined) =>
-  value?.images[0]?.url || NO_DATA_IMAGE;
+  value?.images?.[0]?.url || NO_DATA_IMAGE;
 
-export function getAtLeastImage(images: SpotifyImage[], size: number) {
+export function getAtLeastImage(
+  images: SpotifyImage[] | null | undefined,
+  size: number,
+) {
   const realSize = size * PIXEL_RATIO;
-  const sorted = [...images].sort(
+  // Synthetic import docs carry images: [] (and older docs may lack
+  // the field entirely): both must render the no-data fallback, never
+  // throw. [].find/[length-1] below already fall through to it.
+  const sorted = [...(images ?? [])].sort(
     (a, b) => a.width + a.height - (b.width + b.height),
   );
   return (

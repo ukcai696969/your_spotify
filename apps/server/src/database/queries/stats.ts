@@ -237,20 +237,32 @@ export const albumDateRatio = async (
     },
     { $unwind: "$album" },
     {
-      $group: {
-        _id: getGroupingByTimeSplit(timeSplit, "_id"),
-        totalYear: {
-          $sum: {
-            $multiply: [
-              "$plays",
-              {
-                $toInt: {
-                  $arrayElemAt: [{ $split: ["$album.release_date", "-"] }, 0],
-                },
-              },
-            ],
+      // Synthetic import albums have no release date yet (empty
+      // string) and some real albums have partial dates. Convert with
+      // onError/onNull instead of $toInt (which throws on "" and broke
+      // the whole chart), then keep only numeric years: unknown-date
+      // plays simply do not contribute to the average until enriched.
+      $addFields: {
+        releaseYear: {
+          $convert: {
+            input: {
+              $arrayElemAt: [
+                { $split: [{ $ifNull: ["$album.release_date", ""] }, "-"] },
+                0,
+              ],
+            },
+            to: "int",
+            onError: null,
+            onNull: null,
           },
         },
+      },
+    },
+    { $match: { releaseYear: { $type: "number", $gt: 0 } } },
+    {
+      $group: {
+        _id: getGroupingByTimeSplit(timeSplit, "_id"),
+        totalYear: { $sum: { $multiply: ["$plays", "$releaseYear"] } },
         count: { $sum: "$plays" },
       },
     },

@@ -5,10 +5,34 @@ import { diacriticInsensitiveRegex } from "./searchRegex";
 export const getAlbums = (albumsId: string[]) =>
   AlbumModel.find({ id: { $in: albumsId } });
 
-export const searchAlbum = (str: string) =>
-  AlbumModel.find({
+/**
+ * Search albums by name, with the same synthetic-placeholder rule as
+ * searchArtist: `import1-album-…` docs only for viewers with plays
+ * of them.
+ */
+export const searchAlbum = async (str: string, ownerId?: string) => {
+  const results = await AlbumModel.find({
     name: { $regex: diacriticInsensitiveRegex(str) },
   }).populate("full_artists");
+  const syntheticIds = results
+    .map((album) => album.id)
+    .filter((id) => id.startsWith("import1-"));
+  if (syntheticIds.length === 0) {
+    return results;
+  }
+  if (!ownerId) {
+    return results.filter((album) => !album.id.startsWith("import1-"));
+  }
+  const owned = new Set(
+    await InfosModel.distinct("albumId", {
+      owner: ownerId,
+      albumId: { $in: syntheticIds },
+    }),
+  );
+  return results.filter(
+    (album) => !album.id.startsWith("import1-") || owned.has(album.id),
+  );
+};
 
 export const getAlbumInfos = (albumId: string) => [
   {

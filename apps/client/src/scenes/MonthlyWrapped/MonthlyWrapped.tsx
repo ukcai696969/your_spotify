@@ -166,7 +166,7 @@ export default function MonthlyWrapped() {
       );
       const genreWeights = new Map<string, number>();
       artists.forEach((artist) => {
-        artist.genres.forEach((genre) => {
+        (artist.genres ?? []).forEach((genre) => {
           genreWeights.set(
             genre,
             (genreWeights.get(genre) ?? 0) + (artist.count ?? 1),

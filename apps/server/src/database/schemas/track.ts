@@ -18,6 +18,19 @@ export interface Track {
   track_number: number;
   type: string;
   uri: string;
+  /**
+   * True for a file-first import placeholder: real Spotify id/name from
+   * the Extended-history file, synthetic album/artist ids, no Spotify
+   * metadata yet. The enrichment worker's queue is exactly the set of
+   * tracks with this flag, so it survives restarts. Cleared (unset) when
+   * real Spotify metadata is merged in.
+   */
+  synthetic?: boolean;
+  /** Last deferred-enrichment attempt that found no such track (404/400/null). */
+  enrichmentAttemptedAt?: Date;
+  /** Do not retry enrichment before this time (long-interval retry). */
+  enrichmentNextRetryAt?: Date;
+  enrichmentAttempts?: number;
 }
 
 export type SpotifyTrack = Omit<Track, "artists" | "album"> & {
@@ -46,6 +59,10 @@ export const TrackSchema = new Schema<Track>(
     track_number: Number,
     type: String,
     uri: String,
+    synthetic: { type: Boolean },
+    enrichmentAttemptedAt: Date,
+    enrichmentNextRetryAt: Date,
+    enrichmentAttempts: Number,
   },
   { toJSON: { virtuals: true }, toObject: { virtuals: true } },
 );
@@ -62,4 +79,14 @@ TrackSchema.virtual("full_artists", {
   localField: "artists",
   foreignField: "id",
   justOne: false,
+});
+
+// Enrichment due-queue query: { synthetic: true, enrichmentNextRetryAt
+// absent/past } sorted by enrichmentAttemptedAt. One compound index
+// serves the filter and the sort instead of scanning every synthetic
+// track on each worker pass.
+TrackSchema.index({
+  synthetic: 1,
+  enrichmentNextRetryAt: 1,
+  enrichmentAttemptedAt: 1,
 });

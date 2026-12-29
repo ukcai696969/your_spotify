@@ -439,7 +439,7 @@ export const setUserPublicToken = (userId: string, token: string | null) =>
 
 export const blacklistArtist = (userId: string, artistId: string) =>
   UserModel.findByIdAndUpdate(userId, {
-    $push: { "settings.blacklistedArtists": artistId },
+    $addToSet: { "settings.blacklistedArtists": artistId },
   });
 
 export const unblacklistArtist = (userId: string, artistId: string) =>

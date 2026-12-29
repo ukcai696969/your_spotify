@@ -18,7 +18,10 @@ export const InfosSchema = new Schema<Infos>(
     id: { type: String, index: true },
     albumId: { type: String, index: true },
     primaryArtistId: { type: String, index: true },
-    artistIds: [{ type: String }],
+    // Multikey index: the reconciliation sweep and blacklist/status
+    // queries match on artistIds (incl. the ^import1- synthetic
+    // prefix); without it those are full collection scans.
+    artistIds: { type: [String], index: true },
 
     durationMs: { type: Number },
 

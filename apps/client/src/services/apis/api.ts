@@ -1,4 +1,5 @@
 import Axios from "axios";
+
 import { AdminAccount } from "../redux/modules/admin/reducer";
 import { ImporterState } from "../redux/modules/import/types";
 import { Playlist, PlaylistContext } from "../redux/modules/playlist/types";
@@ -292,6 +293,15 @@ export const api = {
       }[]
     >("/spotify/top/albums", { start, end, nb, offset }),
   getImports: () => get<ImporterState[]>("/imports"),
+  getEnrichmentStatus: () =>
+    get<{
+      waiting: number;
+      parked: number;
+      attempted: number;
+      retryScheduled: number;
+      pendingArtists: number;
+      parkedArtists: number;
+    }>("/import/enrichment-status"),
   doImportPrivacy: (files: File[]) => {
     const formData = new FormData();
     files.forEach((file) => {

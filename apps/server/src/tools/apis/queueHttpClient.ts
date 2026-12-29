@@ -1,6 +1,12 @@
 import { logger } from "../logger";
 
-export type RequestPriority = "normal" | "high";
+/**
+ * "high": login /me and currently-playing. "normal": the poller and
+ * user-facing calls. "low": background enrichment — it must always
+ * yield to polling, so it sits in its own queue behind both, with a
+ * longer deadline (see deadlineMs) so yielding does not kill it.
+ */
+export type RequestPriority = "low" | "normal" | "high";
 
 interface HttpClientRequestConfig {
   method: string;
@@ -10,6 +16,13 @@ interface HttpClientRequestConfig {
   headers?: Record<string, string>;
   priority?: RequestPriority;
   retry429MaxAttempts?: number;
+  /**
+   * Per-request deadline override. Low-priority background work passes
+   * a longer deadline so it can wait out poller bursts in the queue
+   * instead of dying on the default deadline and being mistaken for a
+   * rate limit by its caller.
+   */
+  deadlineMs?: number;
 }
 
 interface HttpClientResponse<T> {
@@ -36,6 +49,7 @@ interface QueueItem<T = any> {
 interface QueueState {
   highPriorityQueue: QueueItem<any>[];
   normalPriorityQueue: QueueItem<any>[];
+  lowPriorityQueue: QueueItem<any>[];
   isProcessingQueue: boolean;
   /** Epoch ms until which Spotify has told us (via 429) to back off. */
   rateLimitedUntil: number;
@@ -76,6 +90,27 @@ export class QueueDeadlineError extends Error {
   }
 }
 
+/**
+ * A low-priority (background enrichment) request reached execution
+ * while the shared 429 rate-limit gate was active, so it was rejected
+ * WITHOUT fetching. The gate is re-checked at execution time, not
+ * just at enqueue: a request queued before a 429 tripped the gate
+ * must not spend a Spotify call into the limit when its turn comes.
+ * Normal/high priority (poller, login) are never gate-rejected here.
+ */
+export class RateLimitGateError extends Error {
+  /** Epoch ms until which the gate is active. */
+  public readonly gateUntil: number;
+
+  constructor(gateUntil: number) {
+    super(
+      `Spotify rate-limit gate active until ${new Date(gateUntil).toISOString()}; low-priority request not sent`,
+    );
+    this.name = "RateLimitGateError";
+    this.gateUntil = gateUntil;
+  }
+}
+
 const DEFAULT_RETRY_429_MAX_ATTEMPTS = 5;
 const DEFAULT_RETRY_AFTER_MS = 1000;
 // Spotify app-level rate limits can send Retry-After of minutes to hours.
@@ -104,6 +139,7 @@ function createQueueState(): QueueState {
   return {
     highPriorityQueue: [],
     normalPriorityQueue: [],
+    lowPriorityQueue: [],
     isProcessingQueue: false,
     rateLimitedUntil: 0,
   };
@@ -157,7 +193,7 @@ export class QueuedHttpClient {
         reject,
         retry429AttemptCount: 0,
         settled: false,
-        deadlineAt: Date.now() + REQUEST_DEADLINE_MS,
+        deadlineAt: Date.now() + (config.deadlineMs ?? REQUEST_DEADLINE_MS),
         deadlineTimer: null,
         requeueTimer: null,
         abortController: null,
@@ -204,6 +240,7 @@ export class QueuedHttpClient {
         for (const queue of [
           this.queueState.highPriorityQueue,
           this.queueState.normalPriorityQueue,
+          this.queueState.lowPriorityQueue,
         ]) {
           const index = queue.indexOf(queueItem as QueueItem<any>);
           if (index !== -1) {
@@ -215,15 +252,16 @@ export class QueuedHttpClient {
           queueItem.requeueTimer = null;
         }
         queueItem.abortController?.abort();
+        const deadlineMs = config.deadlineMs ?? REQUEST_DEADLINE_MS;
         logger.warn(
-          `[spotify-queue] request deadline exceeded after ${REQUEST_DEADLINE_MS}ms: ${config.method} ${config.url}`,
+          `[spotify-queue] request deadline exceeded after ${deadlineMs}ms: ${config.method} ${config.url}`,
         );
         queueItem.reject(
           new QueueDeadlineError(
-            `Spotify request timed out after ${REQUEST_DEADLINE_MS}ms in queue: ${config.method} ${config.url}`,
+            `Spotify request timed out after ${deadlineMs}ms in queue: ${config.method} ${config.url}`,
           ),
         );
-      }, REQUEST_DEADLINE_MS);
+      }, config.deadlineMs ?? REQUEST_DEADLINE_MS);
 
       this.enqueue(queueItem);
 
@@ -283,6 +321,20 @@ export class QueuedHttpClient {
 
   private async execute<T = any>(queueItem: QueueItem<T>) {
     if (queueItem.settled) {
+      return;
+    }
+
+    // Gate re-check at execution (blocker: enqueue-time checks go
+    // stale while a low-priority request waits behind the poller; a
+    // 429 in the meantime must stop it fetching). Poller/login
+    // priorities are unaffected.
+    if (
+      queueItem.config.priority === "low" &&
+      this.queueState.rateLimitedUntil > Date.now()
+    ) {
+      queueItem.reject(
+        new RateLimitGateError(this.queueState.rateLimitedUntil),
+      );
       return;
     }
 
@@ -409,21 +461,22 @@ export class QueuedHttpClient {
     }
   }
 
-  private requeue(queueItem: QueueItem<any>) {
-    if (queueItem.config.priority === "high") {
-      this.queueState.highPriorityQueue.unshift(queueItem);
-      return;
+  private queueFor(priority: RequestPriority | undefined) {
+    if (priority === "high") {
+      return this.queueState.highPriorityQueue;
     }
-    this.queueState.normalPriorityQueue.unshift(queueItem);
+    if (priority === "low") {
+      return this.queueState.lowPriorityQueue;
+    }
+    return this.queueState.normalPriorityQueue;
+  }
+
+  private requeue(queueItem: QueueItem<any>) {
+    this.queueFor(queueItem.config.priority).unshift(queueItem);
   }
 
   private enqueue(queueItem: QueueItem<any>) {
-    if (queueItem.config.priority === "high") {
-      this.queueState.highPriorityQueue.push(queueItem);
-      return;
-    }
-
-    this.queueState.normalPriorityQueue.push(queueItem);
+    this.queueFor(queueItem.config.priority).push(queueItem);
   }
 
   private dequeueNext() {
@@ -432,7 +485,8 @@ export class QueuedHttpClient {
     for (;;) {
       const next =
         this.queueState.highPriorityQueue.shift() ??
-        this.queueState.normalPriorityQueue.shift();
+        this.queueState.normalPriorityQueue.shift() ??
+        this.queueState.lowPriorityQueue.shift();
       if (!next || !next.settled) {
         return next;
       }

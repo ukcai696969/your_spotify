@@ -28,7 +28,7 @@ export default function Artist({
   const [isMobile, isTablet, isDesktop] = useMobile();
   const artistGrid = useArtistGrid();
 
-  const genres = artist.genres.join(", ");
+  const genres = (artist.genres ?? []).join(", ");
 
   const columns: ColumnDescription[] = [
     {

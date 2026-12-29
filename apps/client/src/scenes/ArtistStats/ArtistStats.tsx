@@ -51,7 +51,7 @@ export default function ArtistStats({ artistId, stats }: ArtistStatsProps) {
           />
         }
         title={stats.artist.name}
-        subtitle={stats.artist.genres.join(", ")}
+        subtitle={(stats.artist.genres ?? []).join(", ")}
         hideInterval
       />
       <div className={s.content}>
