@@ -4,6 +4,7 @@ import { getUserFromField, storeInUser } from "../../database";
 import { SpotifyAlbum } from "../../database/schemas/album";
 import { SpotifyArtist } from "../../database/schemas/artist";
 import { SpotifyTrack } from "../../database/schemas/track";
+import { noteUserSpotifyAction } from "../../spotify/enrichmentPacing";
 import { logger } from "../logger";
 import { chunk, wait } from "../misc";
 import { spotifyProvider, SpotifyTokenEndpointError } from "../oauth/Provider";
@@ -428,12 +429,16 @@ export class SpotifyAPI {
   }
 
   public async playTrack(trackUri: string) {
+    noteUserSpotifyAction();
     return this.withAuthRetry((client) =>
       client.put("/me/player/play", { data: { uris: [trackUri] } }),
     );
   }
 
   public async me() {
+    // Login-adjacent user action: enrichment yields around it. The
+    // OAuth callback itself bypasses the queue entirely (routes/oauth).
+    noteUserSpotifyAction();
     const res = await this.withAuthRetry((client) =>
       client.get("/me", { priority: "high" }),
     );
@@ -441,6 +446,7 @@ export class SpotifyAPI {
   }
 
   public async playlists() {
+    noteUserSpotifyAction();
     const items: SpotifyPlaylist[] = [];
 
     let nextUrl = "/me/playlists?limit=50";
@@ -472,6 +478,7 @@ export class SpotifyAPI {
     ids: string[],
     options?: PlaylistWriteOptions,
   ) {
+    noteUserSpotifyAction();
     for (const chk of chunk(ids, 100)) {
       // Feb 2026: POST /playlists/{id}/tracks removed, use /items.
       // Each chunk re-checks the gate (withAuthRetry + queue
@@ -501,6 +508,7 @@ export class SpotifyAPI {
     ids: string[],
     options?: { public?: boolean; description?: string } & PlaylistWriteOptions,
   ): Promise<SpotifyCreatedPlaylist> {
+    noteUserSpotifyAction();
     const { data } = await this.withAuthRetry(
       (client) =>
         client.post(`/me/playlists`, {
@@ -533,6 +541,7 @@ export class SpotifyAPI {
     id: string,
     options?: PlaylistWriteOptions,
   ): Promise<SpotifyPlaylistDetails | null> {
+    noteUserSpotifyAction();
     if (!SPOTIFY_ID.test(id)) {
       return null;
     }
@@ -560,6 +569,7 @@ export class SpotifyAPI {
     details: { name: string; description: string; public?: boolean },
     options?: PlaylistWriteOptions,
   ) {
+    noteUserSpotifyAction();
     await this.withAuthRetry(
       (client) =>
         client.put(`/playlists/${encodeURIComponent(id)}`, {
@@ -584,6 +594,7 @@ export class SpotifyAPI {
     ids: string[],
     options?: PlaylistWriteOptions,
   ) {
+    noteUserSpotifyAction();
     const chunks = chunk(ids, 100);
     const [first, ...rest] = chunks;
     // Feb 2026: PUT /playlists/{id}/tracks removed, use /items.
@@ -608,6 +619,10 @@ export class SpotifyAPI {
    * Returns null when Spotify reports nothing playing (204).
    */
   public async currentlyPlaying(): Promise<SpotifyCurrentlyPlaying | null> {
+    // Deliberately no enrichment user-quiet stamp: the now-playing
+    // page polls this every ~15s, so stamping would pause
+    // enrichment indefinitely while it is open. The "high" queue
+    // tier below already puts this ahead of enrichment.
     const res = await this.withAuthRetry((client) =>
       client.get<SpotifyCurrentlyPlaying | undefined>(
         "/me/player/currently-playing",
@@ -620,10 +635,25 @@ export class SpotifyAPI {
     return res.data;
   }
 
-  async getTrack(id: string) {
+  async getTrack(id: string, options: { priority?: RequestPriority } = {}) {
     try {
-      const client = await this.checkToken();
-      const res = await client.get(`/tracks/${id}`);
+      // Enrichment's single-id fallback passes priority "low": it then
+      // goes through withAuthRetry so the rate-limit gate is checked
+      // before the call and around the 401 retry, queues behind the
+      // poller/clicks, and never retries a 429 inline. Default
+      // callers keep the historical direct path unchanged.
+      const res =
+        options.priority === "low"
+          ? await this.withAuthRetry(
+              (client) =>
+                client.get(`/tracks/${encodeURIComponent(id)}`, {
+                  priority: "low",
+                  deadlineMs: 5 * 60 * 1000,
+                  retry429MaxAttempts: 0,
+                }),
+              "low",
+            )
+          : await (await this.checkToken()).get(`/tracks/${id}`);
       return res.data as SpotifyTrack;
     } catch (e) {
       // Only a real 404 means the track does not exist; a 400 means the id
@@ -657,7 +687,15 @@ export class SpotifyAPI {
 
   /**
    * Real batch lookup: GET /tracks?ids= (max 100 ids per call), used by
-   * the deferred-enrichment worker. Unlike getTracks above (one call
+   * the deferred-enrichment worker. Endpoint reality: reviewers
+   * flagged the batch endpoints as removed in Spotify's Feb 2026
+   * changes, but live on 29 Dec 2026 this app got a 429
+   * QUOTA_EXCEEDED (not 404) from GET /tracks?ids=, so the endpoint
+   * responds for this app. It also appears to cost ~1 quota unit per
+   * id, so the worker only ever sends tiny batches (default 5; see
+   * enrichmentPacing). If the endpoint is ever removed for this app,
+   * the worker's systemic-failure guard falls back to single-id
+   * GET /tracks/{id} instead of parking healthy tracks. Unlike getTracks above (one call
    * per id, kept for existing callers' error semantics), this returns
    * an array aligned with the input where a track Spotify no longer
    * knows is `null`, and HTTP errors propagate untouched: 429 / queue
@@ -705,7 +743,9 @@ export class SpotifyAPI {
 
   /**
    * Real batch lookup: GET /artists?ids= (max 50 ids per call).
-   * Same alignment/null/error contract as getTracksBatch.
+   * Same alignment/null/error contract as getTracksBatch, including
+   * the per-id quota cost and the single-id fallback if the batch
+   * endpoint ever stops responding for this app.
    */
   async getArtistsBatch(
     spotifyIds: string[],
@@ -760,12 +800,32 @@ export class SpotifyAPI {
     return albums;
   }
 
-  async getArtist(id: string) {
+  async getArtist(id: string, options: { priority?: RequestPriority } = {}) {
     try {
-      const client = await this.checkToken();
-      const res = await client.get(`/artists/${id}`);
+      const res =
+        options.priority === "low"
+          ? await this.withAuthRetry(
+              (client) =>
+                client.get(`/artists/${encodeURIComponent(id)}`, {
+                  priority: "low",
+                  deadlineMs: 5 * 60 * 1000,
+                  retry429MaxAttempts: 0,
+                }),
+              "low",
+            )
+          : await (await this.checkToken()).get(`/artists/${id}`);
       return res.data as SpotifyArtist;
     } catch (e) {
+      if (options.priority === "low") {
+        // Enrichment fallback: only a real 400/404 means "not found"
+        // (park it). Anything else (429, gate, 403, 5xx, deadline)
+        // must propagate so the worker backs off instead of parking
+        // a healthy artist for a week on a transient failure.
+        if (e instanceof HttpError && (e.status === 404 || e.status === 400)) {
+          return undefined;
+        }
+        throw e;
+      }
       rethrowIfRateLimitedOrForbidden(e);
       return undefined;
     }

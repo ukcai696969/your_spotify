@@ -26,6 +26,7 @@ import {
   getCollaborativeBestArtists,
   getCollaborativeBestSongs,
 } from "../database/queries/collaborative";
+import { noteUserSpotifyAction } from "../spotify/enrichmentPacing";
 import { refreshUser } from "../spotify/looper";
 import { DateFormatter, intervalToDisplay } from "../tools/date";
 import { logger } from "../tools/logger";
@@ -47,6 +48,9 @@ export const router = Router();
 // recovery action if plays ever look missing again.
 router.post("/refresh", logged, async (req, res) => {
   const { user } = req as LoggedRequest;
+  // Manual refresh is a click: enrichment pauses around it (the
+  // background poller calling refreshUser does not stamp this).
+  noteUserSpotifyAction();
   try {
     const summary = await refreshUser(user, { ignoreCursor: true });
     res.status(200).send(summary);

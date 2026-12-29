@@ -44,6 +44,35 @@ const validators = {
     toNumber,
     z.number().int().min(30).max(3600).optional(),
   ),
+  // Deferred enrichment pacing (fork feature). A batch call costs
+  // roughly one Spotify quota unit per id in development mode, so
+  // enrichment runs tiny and slow and yields to user actions; see
+  // spotify/enrichmentPacing.ts. Defaults: 5 ids every 240s, at most
+  // 90 units/hour and 1200 units/day, pausing for 120s after a
+  // discrete user action (playlist write, manual refresh, validated
+  // login, play; not polling/now-playing). The effective batch size
+  // is clamped to the smaller budget, so a budget below the batch
+  // size cannot pause enrichment permanently.
+  ENRICHMENT_BATCH_SIZE: z.preprocess(
+    toNumber,
+    z.number().int().min(1).max(10).optional(),
+  ),
+  ENRICHMENT_INTERVAL_SECONDS: z.preprocess(
+    toNumber,
+    z.number().int().min(60).max(3600).optional(),
+  ),
+  ENRICHMENT_HOURLY_BUDGET: z.preprocess(
+    toNumber,
+    z.number().int().min(1).max(100000).optional(),
+  ),
+  ENRICHMENT_DAILY_BUDGET: z.preprocess(
+    toNumber,
+    z.number().int().min(1).max(1000000).optional(),
+  ),
+  ENRICHMENT_USER_QUIET_SECONDS: z.preprocess(
+    toNumber,
+    z.number().int().min(0).max(3600).optional(),
+  ),
 } as const;
 
 const validatedEnv: Record<string, any> = {};

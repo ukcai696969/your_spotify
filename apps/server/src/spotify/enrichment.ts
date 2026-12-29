@@ -22,8 +22,14 @@ import {
   SpotifyTransientTokenError,
 } from "../tools/apis/spotifyApi";
 import { logger } from "../tools/logger";
-import { chunk, uniq, wait } from "../tools/misc";
+import { uniq, wait } from "../tools/misc";
 import { createIgnoringDuplicates } from "./dbTools";
+import {
+  enrichmentPacer,
+  enrichmentPacingConfig,
+  EnrichmentPauseReason,
+  resolveEnrichmentPause,
+} from "./enrichmentPacing";
 import {
   CollapsedSyntheticTrack,
   isSpotifyId,
@@ -68,15 +74,28 @@ import {
  *   ids. Auth failures cool that user down and re-plan; transient
  *   token-refresh failures back off globally with no cooldown.
  * - All Spotify calls go through the low-priority queue tier (the
- *   poller always wins), the rate-limit gate is re-checked at queue
- *   execution and before the 401 auth retry (not just at enqueue),
- *   and pacing is one batch then >=30s.
+ *   poller and user clicks always win), the rate-limit gate is
+ *   re-checked at queue execution and before the 401 auth retry
+ *   (not just at enqueue), and pacing is small and slow: one tiny
+ *   batch (default 5 ids) per pass, minutes apart (default 4min),
+ *   under a rolling hourly/daily quota-unit budget, pausing around
+ *   user actions. See enrichmentPacing.ts for why (a 100-id batch
+ *   quota-locked the app for ~2h on 29 Dec 2026) and the env knobs.
  */
 
-const TRACK_BATCH_SIZE = 100;
-const ARTIST_BATCH_SIZE = 50;
+// Tiny batches: a batch call costs ~1 quota unit per id, so batch
+// size IS the quota spend per pass. Default 5 (env-capped at 10).
+const TRACK_BATCH_SIZE = enrichmentPacingConfig.batchSize;
+const ARTIST_BATCH_SIZE = enrichmentPacingConfig.batchSize;
 const IDLE_WAIT_MS = 60 * 1000;
-const PRODUCTIVE_WAIT_MS = 35 * 1000;
+// Spacing between productive passes (default 4min): batches are
+// minutes apart, never back-to-back. One batch call per pass total —
+// artists from a track batch are deferred to artist passes instead
+// of firing a second call inline.
+const PRODUCTIVE_WAIT_MS = enrichmentPacingConfig.intervalMs;
+/** Cap on budget/quiet pause sleeps, so the worker rechecks (and the
+ * reconciliation sweep still runs) instead of sleeping up to a day. */
+const MAX_PAUSE_WAIT_MS = 15 * 60 * 1000;
 /** Extra yield after a rate-limit gate episode, so the poller goes first. */
 const POST_GATE_YIELD_MS = 60 * 1000;
 const INITIAL_BACKOFF_MS = 60 * 1000;
@@ -98,10 +117,6 @@ const OWNER_SCAN_PAGE_SIZE = 500;
 /** Candidate users considered / tried per pass (quota partition). */
 const MAX_CANDIDATE_USERS = 50;
 const MAX_CANDIDATE_ATTEMPTS = 5;
-/** Inline artist chunks after a track batch: one chunk, rest queue. */
-const INLINE_ARTIST_CAP = ARTIST_BATCH_SIZE;
-/** Pause between artist chunks if a caller ever passes several. */
-const ARTIST_CHUNK_PACE_MS = 2000;
 
 export interface TrackLinkage {
   albumId: string;
@@ -1228,6 +1243,19 @@ export interface EnrichmentStatus {
   pendingArtists: number;
   /** Real-id artists referenced by this user's plays, parked until retry. */
   parkedArtists: number;
+  /**
+   * ISO time until which enrichment is paused (Spotify rate-limit
+   * gate, user-action quiet period, or quota budget), or null when
+   * it may run on its next pass. Lets Settings say "paused until
+   * HH:MM" instead of a waiting count that never moves unexplained.
+   */
+  pausedUntil: string | null;
+  pauseReason: "rate-limit-gate" | EnrichmentPauseReason | null;
+  /** Pacing in effect, so the client can set expectations honestly. */
+  batchSize: number;
+  intervalSeconds: number;
+  hourlyBudgetUsed: number;
+  hourlyBudget: number;
 }
 
 /**
@@ -1303,6 +1331,19 @@ export async function getEnrichmentStatus(
     }
   }
 
+  const statusNow = Date.now();
+  const gateUntil = spotifyHttpClientFactory.rateLimitedUntil();
+  const allowance = enrichmentPacer.check(
+    enrichmentPacingConfig.batchSize,
+    statusNow,
+  );
+  // Longest of gate vs quiet/budget pause, with matching reason:
+  // reporting the gate alone understates a longer pacing pause.
+  const { pausedUntilMs, pauseReason } = resolveEnrichmentPause(
+    gateUntil,
+    allowance,
+    statusNow,
+  );
   return {
     waiting: waitingIds.length,
     parked: parkedIds.length,
@@ -1312,6 +1353,12 @@ export async function getEnrichmentStatus(
     retryScheduled: parkedIds.length,
     pendingArtists,
     parkedArtists,
+    pausedUntil: pausedUntilMs ? new Date(pausedUntilMs).toISOString() : null,
+    pauseReason,
+    batchSize: enrichmentPacingConfig.batchSize,
+    intervalSeconds: Math.round(enrichmentPacingConfig.intervalMs / 1000),
+    hourlyBudgetUsed: enrichmentPacer.usage(statusNow).hourly,
+    hourlyBudget: enrichmentPacingConfig.hourlyBudget,
   };
 }
 
@@ -1406,12 +1453,15 @@ export class EnrichmentSystemicError extends Error {
 export interface BatchFetchResult<T> {
   /** Resolved ids: payload, or null for a confirmed poison/missing id. */
   results: Map<string, T | null>;
-  /** Ids not resolved (gate/429/systemic abort): left queued, unparked. */
+  /** Ids not resolved (gate/429/systemic/pause abort): left queued, unparked. */
   unresolved: string[];
   /** Error that aborted the batch, after partial results were kept. */
   error?: unknown;
   /** The rate-limit gate stopped us before a (sub-)call. */
   gateBlocked?: boolean;
+  /** User-quiet / budget pause stopped us before a (sub-)call. */
+  pauseWaitMs?: number;
+  pauseReason?: EnrichmentPauseReason;
 }
 
 /**
@@ -1422,29 +1472,59 @@ export interface BatchFetchResult<T> {
  * Systemic failure guard: if singleton failures with the same status
  * reach a small threshold, or the bisect call cap is hit, the whole
  * batch is treated as a systemic rejection (bad request shape, app
- * problem) — abort WITHOUT parking any of the singleton failures,
- * since they may all be false. Partial results from successful
- * sub-batches are always preserved, including when a 429, the
- * rate-limit gate, or an auth error aborts mid-bisect; the caller
- * processes them before backing off / trying the next user. The gate
- * is checked before every sub-call.
+ * problem, or the batch endpoint no longer existing for this app) —
+ * abort WITHOUT parking any of the singleton failures, since they
+ * may all be false. When a single-id fetcher is supplied, a systemic
+ * batch failure then falls back to single-id calls (GET /tracks/{id}
+ * / GET /artists/{id}) for the unresolved ids: if singles succeed,
+ * the batch endpoint was the problem and enrichment carries on; if
+ * singles also 400/404 across the board, it stays systemic and
+ * nothing is parked. Partial results are always preserved, including
+ * when a 429, the rate-limit gate, an auth error, or a pacing pause
+ * aborts mid-bisect; the caller processes them before backing off /
+ * trying the next user.
+ *
+ * Pacing: every (sub-)call first reserves its ids against the
+ * enrichment budget and checks the user-quiet pause (see
+ * enrichmentPacing), and the rate-limit gate is checked before every
+ * sub-call. A click landing mid-bisect therefore stops further
+ * enrichment spend at the next sub-call boundary.
  */
 async function fetchBatchIsolatingPoison<T>(
   ids: string[],
   fetchBatch: (ids: string[]) => Promise<(T | null)[]>,
+  fetchSingle?: (id: string) => Promise<T | null>,
 ): Promise<BatchFetchResult<T>> {
   const results = new Map<string, T | null>();
   const unresolved: string[] = [];
   const singletonFailures: { id: string; status: number }[] = [];
   let error: unknown;
   let gateBlocked = false;
+  let pauseWaitMs: number | undefined;
+  let pauseReason: EnrichmentPauseReason | undefined;
   let calls = 0;
+
+  const stopped = () => Boolean(error || gateBlocked || pauseWaitMs);
+
+  /** Reserve budget + honour user-quiet before spending a call. */
+  const reserveOrPause = (units: number): boolean => {
+    const allowance = enrichmentPacer.reserve(units, Date.now());
+    if (!allowance.allowed) {
+      pauseWaitMs = allowance.waitMs;
+      pauseReason = allowance.reason;
+      logger.info(
+        `[Enrichment] pausing before Spotify call (${allowance.reason}, ${Math.ceil(allowance.waitMs / 1000)}s); user actions and quota budget win over enrichment`,
+      );
+      return false;
+    }
+    return true;
+  };
 
   const visit = async (batch: string[]): Promise<void> => {
     if (batch.length === 0) {
       return;
     }
-    if (error || gateBlocked) {
+    if (stopped()) {
       unresolved.push(...batch);
       return;
     }
@@ -1457,6 +1537,10 @@ async function fetchBatchIsolatingPoison<T>(
       error = new EnrichmentSystemicError(
         `poison-bisect call cap (${MAX_BISECT_CALLS}) reached; aborting batch without parking unresolved ids`,
       );
+      unresolved.push(...batch);
+      return;
+    }
+    if (!reserveOrPause(batch.length)) {
       unresolved.push(...batch);
       return;
     }
@@ -1507,7 +1591,79 @@ async function fetchBatchIsolatingPoison<T>(
 
   await visit(ids);
 
-  if (error instanceof EnrichmentSystemicError) {
+  if (error instanceof EnrichmentSystemicError && fetchSingle) {
+    // The batch endpoint may be gone for this app (Feb 2026 changes)
+    // while single-id endpoints still work. Try singles for every
+    // id the batch path could not resolve, budget/quiet/gate
+    // permitting. Only a clean sweep with at least one success (or
+    // fewer than the systemic threshold of not-founds) clears the
+    // systemic error; singles failing across the board keeps it, so
+    // healthy ids are never parked on an endpoint problem.
+    const candidates = uniq([
+      ...singletonFailures.map((failure) => failure.id),
+      ...unresolved,
+    ]).filter((id) => !results.has(id));
+    unresolved.length = 0;
+    const notFound: string[] = [];
+    let successes = 0;
+    let fallbackError: unknown;
+    for (let index = 0; index < candidates.length; index += 1) {
+      const id = candidates[index]!;
+      if (spotifyHttpClientFactory.rateLimitedUntil() > Date.now()) {
+        gateBlocked = true;
+        unresolved.push(...candidates.slice(index));
+        break;
+      }
+      if (!reserveOrPause(1)) {
+        unresolved.push(...candidates.slice(index));
+        break;
+      }
+      try {
+        const payload = await fetchSingle(id);
+        if (payload) {
+          results.set(id, payload);
+          successes += 1;
+        } else {
+          notFound.push(id);
+        }
+      } catch (fetchError) {
+        if (fetchError instanceof RateLimitGateError) {
+          gateBlocked = true;
+        } else {
+          fallbackError = fetchError;
+        }
+        unresolved.push(...candidates.slice(index));
+        break;
+      }
+    }
+    if (!gateBlocked && !pauseWaitMs && !fallbackError) {
+      if (successes > 0 || notFound.length < MAX_SINGLETON_POISON_FAILURES) {
+        logger.warn(
+          `[Enrichment] batch endpoint failed systemically but single-id fallback resolved ${successes} id(s) (${notFound.length} not found); continuing with single-id results`,
+        );
+        for (const id of notFound) {
+          results.set(id, null);
+        }
+        error = undefined;
+        singletonFailures.length = 0;
+      } else {
+        // Singles 400/404 across the board too: genuinely systemic
+        // (or every id really is gone, indistinguishable) — park
+        // none, retry on the long backoff.
+        unresolved.push(...notFound);
+      }
+    } else {
+      // Paused/gated/errored mid-fallback: ids already resolved stay
+      // resolved, the rest (incl. not-founds not yet confirmed by a
+      // completed sweep) stay queued unparked.
+      unresolved.push(...notFound);
+      if (fallbackError) {
+        error = fallbackError;
+      } else if (gateBlocked || pauseWaitMs) {
+        error = undefined;
+      }
+    }
+  } else if (error instanceof EnrichmentSystemicError) {
     // Singleton failures may all be false positives of a systemic
     // rejection: leave them queued instead of parking them for a week.
     unresolved.push(...singletonFailures.map((failure) => failure.id));
@@ -1519,7 +1675,7 @@ async function fetchBatchIsolatingPoison<T>(
       results.set(failure.id, null);
     }
   }
-  return { results, unresolved, error, gateBlocked };
+  return { results, unresolved, error, gateBlocked, pauseWaitMs, pauseReason };
 }
 
 async function storeFullArtist(artist: SpotifyArtist) {
@@ -1552,6 +1708,8 @@ async function storeFullArtist(artist: SpotifyArtist) {
 
 export interface EnrichArtistsResult {
   gateBlocked?: boolean;
+  pauseWaitMs?: number;
+  pauseReason?: EnrichmentPauseReason;
   error?: unknown;
 }
 
@@ -1559,8 +1717,10 @@ export interface EnrichArtistsResult {
  * Fetch full artists (images/genres) for real ids still marked
  * synthetic. DB-first: already-enriched and parked artists are skipped
  * without a call; invalid ids are parked instead of poisoning a batch.
- * Partial results are stored before any gate/error is reported, and
- * the caller must honour gateBlocked/error (back off / next user).
+ * Partial results are stored before any gate/pause/error is
+ * reported, and the caller must honour them (back off / next user).
+ * One tiny batch per call: ids beyond the batch size stay queued for
+ * a later pass, so a pass never fires several calls back-to-back.
  */
 async function enrichArtists(
   api: SpotifyAPI,
@@ -1603,58 +1763,63 @@ async function enrichArtists(
       )
       .map((artist) => artist.id),
   ];
-  const chunks = chunk(dueIds, ARTIST_BATCH_SIZE);
-  for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
-    const idsChunk = chunks[chunkIndex]!;
-    if (chunkIndex > 0) {
-      // Pace consecutive artist chunks instead of firing them
-      // back-to-back into the rate limit.
-      await wait(ARTIST_CHUNK_PACE_MS);
-    }
-    const fetched = await fetchBatchIsolatingPoison(idsChunk, (batch) =>
-      api.getArtistsBatch(batch),
+  const idsChunk = dueIds.slice(0, ARTIST_BATCH_SIZE);
+  if (dueIds.length > idsChunk.length) {
+    logger.info(
+      `[Enrichment] ${dueIds.length - idsChunk.length} artist(s) deferred to later passes (batch size ${ARTIST_BATCH_SIZE})`,
     );
-    for (const [artistId, artist] of fetched.results) {
-      try {
-        if (artist && artist.id === artistId && artist.name?.trim()) {
-          await storeFullArtist(artist);
-        } else {
-          if (artist && artist.id !== artistId) {
-            logger.warn(
-              `[Enrichment] Spotify returned artist ${artist.id} for requested ${artistId}; parking the requested id`,
-            );
-          } else if (artist) {
-            logger.warn(
-              `[Enrichment] Spotify returned incomplete artist payload for ${artistId}; parking it`,
-            );
-          }
-          await stampArtistNotFound(artistId);
+  }
+  const fetched = await fetchBatchIsolatingPoison(
+    idsChunk,
+    (batch) => api.getArtistsBatch(batch),
+    async (id) => (await api.getArtist(id, { priority: "low" })) ?? null,
+  );
+  for (const [artistId, artist] of fetched.results) {
+    try {
+      if (artist && artist.id === artistId && artist.name?.trim()) {
+        await storeFullArtist(artist);
+      } else {
+        if (artist && artist.id !== artistId) {
+          logger.warn(
+            `[Enrichment] Spotify returned artist ${artist.id} for requested ${artistId}; parking the requested id`,
+          );
+        } else if (artist) {
+          logger.warn(
+            `[Enrichment] Spotify returned incomplete artist payload for ${artistId}; parking it`,
+          );
         }
-      } catch (storeError) {
-        logger.error(
-          `[Enrichment] failed to store/park artist ${artistId}; continuing batch`,
-          storeError,
-        );
-        // Count the failure so a deterministic store error parks
-        // after MAX_ENRICHMENT_ATTEMPTS instead of head-of-line
-        // blocking the artist queue every pass.
-        await stampArtistAttempted(artistId).catch((stampError) =>
-          logger.error(
-            `[Enrichment] failed to stamp attempted artist ${artistId}`,
-            stampError,
-          ),
-        );
+        await stampArtistNotFound(artistId);
       }
-    }
-    if (fetched.gateBlocked) {
-      logger.warn(
-        "[Enrichment] rate-limit gate active; pausing artist enrichment",
+    } catch (storeError) {
+      logger.error(
+        `[Enrichment] failed to store/park artist ${artistId}; continuing batch`,
+        storeError,
       );
-      return { gateBlocked: true };
+      // Count the failure so a deterministic store error parks
+      // after MAX_ENRICHMENT_ATTEMPTS instead of head-of-line
+      // blocking the artist queue every pass.
+      await stampArtistAttempted(artistId).catch((stampError) =>
+        logger.error(
+          `[Enrichment] failed to stamp attempted artist ${artistId}`,
+          stampError,
+        ),
+      );
     }
-    if (fetched.error) {
-      return { error: fetched.error };
-    }
+  }
+  if (fetched.gateBlocked) {
+    logger.warn(
+      "[Enrichment] rate-limit gate active; pausing artist enrichment",
+    );
+    return { gateBlocked: true };
+  }
+  if (fetched.pauseWaitMs) {
+    return {
+      pauseWaitMs: fetched.pauseWaitMs,
+      pauseReason: fetched.pauseReason,
+    };
+  }
+  if (fetched.error) {
+    return { error: fetched.error };
   }
   return {};
 }
@@ -1957,6 +2122,9 @@ export interface EnrichmentPassResult {
   didWork: boolean;
   /** Set when the Spotify rate-limit gate is holding us off. */
   gateWaitMs?: number;
+  /** Set when user-quiet / quota budget is holding us off. */
+  pauseWaitMs?: number;
+  pauseReason?: EnrichmentPauseReason;
   /** Queued work exists but no candidate user has a usable token. */
   noUsableUser?: boolean;
 }
@@ -2011,14 +2179,23 @@ async function executeWork(
         ),
       };
     }
+    if (result.pauseWaitMs) {
+      return {
+        didWork: true,
+        pauseWaitMs: result.pauseWaitMs,
+        pauseReason: result.pauseReason,
+      };
+    }
     if (result.error) {
       throw result.error;
     }
     return { didWork: true };
   }
 
-  const fetched = await fetchBatchIsolatingPoison(ids, (batch) =>
-    api.getTracksBatch(batch),
+  const fetched = await fetchBatchIsolatingPoison(
+    ids,
+    (batch) => api.getTracksBatch(batch),
+    async (id) => (await api.getTrack(id, { priority: "low" })) ?? null,
   );
 
   // Process every resolved id, whatever aborted the rest of the batch.
@@ -2076,35 +2253,26 @@ async function executeWork(
       ),
     };
   }
+  if (fetched.pauseWaitMs) {
+    return {
+      didWork: true,
+      pauseWaitMs: fetched.pauseWaitMs,
+      pauseReason: fetched.pauseReason,
+    };
+  }
   if (fetched.error) {
     throw fetched.error;
   }
 
-  // Inline artist enrichment for this batch's artists, capped to one
-  // chunk per pass so a 100-track batch cannot fire several artist
-  // calls back-to-back; the rest stay queued for artist passes. Its
-  // gate/error outcome is honoured, not ignored.
-  const inlineArtistIds = uniq(artistIdsNeedingEnrichment);
-  if (inlineArtistIds.length > INLINE_ARTIST_CAP) {
+  // No inline artist call: one batch call per pass, minutes apart,
+  // is the pacing contract. Simplified artists from this batch stay
+  // synthetic (real id) and are picked up by artist passes (every
+  // fourth pass prefers artists, so they cannot starve).
+  const deferredArtistIds = uniq(artistIdsNeedingEnrichment);
+  if (deferredArtistIds.length > 0) {
     logger.info(
-      `[Enrichment] ${inlineArtistIds.length - INLINE_ARTIST_CAP} artist(s) deferred to artist passes (inline cap ${INLINE_ARTIST_CAP}/pass)`,
+      `[Enrichment] ${deferredArtistIds.length} artist(s) queued for artist passes (no inline artist call; one batch per pass)`,
     );
-  }
-  const artistResult = await enrichArtists(
-    api,
-    inlineArtistIds.slice(0, INLINE_ARTIST_CAP),
-  );
-  if (artistResult.gateBlocked) {
-    return {
-      didWork: true,
-      gateWaitMs: Math.max(
-        0,
-        spotifyHttpClientFactory.rateLimitedUntil() - Date.now(),
-      ),
-    };
-  }
-  if (artistResult.error) {
-    throw artistResult.error;
   }
   return { didWork: true };
 }
@@ -2112,9 +2280,9 @@ async function executeWork(
 let passInFlight = false;
 
 /**
- * One worker pass: up to 100 synthetic tracks via one batch call (plus
- * a capped chunk of their artists), or up to 50 queued real-id
- * artists — always partitioned so the token spent belongs to an owner
+ * One worker pass: one tiny batch (default 5) of synthetic tracks
+ * via one batch call, or the same number of queued real-id artists
+ * — always partitioned so the token spent belongs to an owner
  * of every owned id in the batch. Tracks are the main queue, but the
  * artist queue must not starve behind a long track backlog: every
  * fourth pass prefers artists, and if the preferred kind has no
@@ -2135,6 +2303,20 @@ export async function enrichOnce(): Promise<EnrichmentPassResult> {
     const gateUntil = spotifyHttpClientFactory.rateLimitedUntil();
     if (gateUntil > Date.now()) {
       return { didWork: false, gateWaitMs: gateUntil - Date.now() };
+    }
+    // User priority + quota budget, checked before planning so a
+    // click (or an exhausted budget) pauses enrichment without even
+    // scanning the queue. Re-checked at every sub-call via reserve.
+    const allowance = enrichmentPacer.check(
+      enrichmentPacingConfig.batchSize,
+      Date.now(),
+    );
+    if (!allowance.allowed) {
+      return {
+        didWork: false,
+        pauseWaitMs: allowance.waitMs,
+        pauseReason: allowance.reason,
+      };
     }
     passCounter += 1;
     const preferred: DueWorkKind = passCounter % 4 === 0 ? "artists" : "tracks";
@@ -2203,11 +2385,13 @@ let workerStarted = false;
 
 /**
  * Start the background enrichment loop exactly once per process.
- * Pacing: one batch, then >=30s; a longer yield after a rate-limit
- * gate episode so the poller goes first; exponential backoff on
+ * Pacing: one tiny batch, then minutes (default 4min); a longer
+ * yield after a rate-limit gate episode so the poller goes first;
+ * user-quiet/budget pauses wait out the pause (capped, rechecked);
+ * exponential backoff on
  * 429/quota/systemic/transient failures. A queue deadline is NOT a
  * rate limit (low-priority work yielding to the poller), so it waits
- * a flat minute without growing the backoff. The queue is the
+ * one pacing interval without growing the backoff. The queue is the
  * synthetic flags in Mongo, so a restart simply resumes, and the
  * first pass runs the reconciliation sweep.
  */
@@ -2216,15 +2400,24 @@ export function startEnrichmentWorker() {
     return;
   }
   workerStarted = true;
-  logger.info("[Enrichment] deferred-enrichment worker started");
+  logger.info(
+    `[Enrichment] deferred-enrichment worker started (batch ${enrichmentPacingConfig.batchSize} ids every ${Math.round(enrichmentPacingConfig.intervalMs / 1000)}s, budget ${enrichmentPacingConfig.hourlyBudget}/hour ${enrichmentPacingConfig.dailyBudget}/day, user-quiet ${Math.round(enrichmentPacingConfig.userQuietMs / 1000)}s; user clicks and the poller win)`,
+  );
   void (async () => {
     let backoffMs = INITIAL_BACKOFF_MS;
     let loggedGateUntil = 0;
+    let loggedPauseKey = "";
     let postGateYieldPending = false;
     for (;;) {
       let waitMs = IDLE_WAIT_MS;
+      // A pass that may have spent quota (did work, or threw after
+      // spending) is always followed by at least one pacing
+      // interval, whatever shorter pause/gate/backoff wait applied:
+      // batches stay minutes apart on every path, not just success.
+      let mayHaveSpent = false;
       try {
         const result = await enrichOnce();
+        mayHaveSpent = result.didWork;
         if (result.gateWaitMs) {
           const gateUntil = spotifyHttpClientFactory.rateLimitedUntil();
           if (loggedGateUntil !== gateUntil) {
@@ -2237,6 +2430,20 @@ export function startEnrichmentWorker() {
           // Wait out the gate, then yield a further minute so the
           // poller (normal priority) resumes before enrichment does.
           waitMs = result.gateWaitMs + POST_GATE_YIELD_MS;
+        } else if (result.pauseWaitMs) {
+          // User-quiet or quota budget: wait it out (capped so the
+          // sweep/status stay fresh on a long budget pause). A pause
+          // is not a failure, so backoff does not grow.
+          backoffMs = INITIAL_BACKOFF_MS;
+          const pauseUntil = Date.now() + result.pauseWaitMs;
+          const pauseKey = `${result.pauseReason}:${Math.ceil(pauseUntil / 60000)}`;
+          if (loggedPauseKey !== pauseKey) {
+            loggedPauseKey = pauseKey;
+            logger.info(
+              `[Enrichment] paused (${result.pauseReason}) until ${new Date(pauseUntil).toISOString()}; user actions and quota budget win over enrichment`,
+            );
+          }
+          waitMs = Math.min(result.pauseWaitMs, MAX_PAUSE_WAIT_MS);
         } else if (result.didWork) {
           backoffMs = INITIAL_BACKOFF_MS;
           waitMs = postGateYieldPending
@@ -2250,6 +2457,7 @@ export function startEnrichmentWorker() {
           waitMs = IDLE_WAIT_MS;
         }
       } catch (error) {
+        mayHaveSpent = true;
         if (error instanceof RateLimitGateError) {
           postGateYieldPending = true;
           waitMs =
@@ -2259,10 +2467,10 @@ export function startEnrichmentWorker() {
           );
         } else if (error instanceof QueueDeadlineError) {
           logger.warn(
-            `[Enrichment] queue deadline exceeded (low-priority work yielding to the poller, not a rate limit); waiting ${IDLE_WAIT_MS / 1000}s. Synthetic tracks stay queued in Mongo.`,
+            `[Enrichment] queue deadline exceeded (low-priority work yielding to the poller, not a rate limit); waiting ${PRODUCTIVE_WAIT_MS / 1000}s. Synthetic tracks stay queued in Mongo.`,
             error.message,
           );
-          waitMs = IDLE_WAIT_MS;
+          waitMs = PRODUCTIVE_WAIT_MS;
         } else {
           const isRateLimit =
             error instanceof HttpError &&
@@ -2281,6 +2489,9 @@ export function startEnrichmentWorker() {
           waitMs = backoffMs;
           backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
         }
+      }
+      if (mayHaveSpent) {
+        waitMs = Math.max(waitMs, PRODUCTIVE_WAIT_MS);
       }
       await wait(waitMs);
     }

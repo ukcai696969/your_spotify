@@ -37,6 +37,42 @@ const REFRESH_IF_RUNNING_INTERVAL = 2000;
 const ENRICHMENT_REFRESH_INTERVAL = 45000;
 const ENRICHMENT_ERROR_RETRY_INTERVAL = 60000;
 
+// "14:30" today, "30 Dec 14:30" on another day (a daily-budget or
+// rate-limit pause can run past midnight; a bare time would mislead).
+const formatPausedUntil = (pausedUntil: string): string => {
+  const until = new Date(pausedUntil);
+  const time = until.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const now = new Date();
+  const isToday =
+    until.getFullYear() === now.getFullYear() &&
+    until.getMonth() === now.getMonth() &&
+    until.getDate() === now.getDate();
+  return isToday
+    ? time
+    : `${until.toLocaleDateString([], {
+        day: "numeric",
+        month: "short",
+      })} ${time}`;
+};
+
+const pauseReasonLabel = (pauseReason: string | null): string => {
+  switch (pauseReason) {
+    case "rate-limit-gate":
+      return " (Spotify rate limit)";
+    case "user-quiet":
+      return " (your clicks go first)";
+    case "daily-budget":
+      return " (daily quota budget)";
+    case "hourly-budget":
+      return " (hourly quota budget)";
+    default:
+      return " (quota budget)";
+  }
+};
+
 export default function Importer() {
   const dispatch = useAppDispatch();
   const imports = useSelector(selectImportStates);
@@ -52,6 +88,10 @@ export default function Importer() {
     waiting: number;
     parked: number;
     pendingArtists: number;
+    pausedUntil: string | null;
+    pauseReason: string | null;
+    batchSize: number;
+    intervalSeconds: number;
   } | null>(null);
 
   // eslint-disable-next-line react-no-manual-memo/no-hook-memo
@@ -94,6 +134,10 @@ export default function Importer() {
           waiting: data.waiting,
           parked: data.parked,
           pendingArtists: data.pendingArtists,
+          pausedUntil: data.pausedUntil,
+          pauseReason: data.pauseReason,
+          batchSize: data.batchSize,
+          intervalSeconds: data.intervalSeconds,
         });
         if (
           data.waiting > 0 ||
@@ -172,6 +216,13 @@ export default function Importer() {
                 enrichment.pendingArtists === 1 ? "artist" : "artists"
               }`}{" "}
             waiting for Spotify details
+            {enrichment.pausedUntil
+              ? ` — paused until ${formatPausedUntil(
+                  enrichment.pausedUntil,
+                )}${pauseReasonLabel(enrichment.pauseReason)}`
+              : ` — fetching ${enrichment.batchSize} every ${Math.round(
+                  enrichment.intervalSeconds / 60,
+                )} min so your clicks and polling keep priority`}
           </Text>
         )}
       {enrichment !== null && enrichment.parked > 0 && (

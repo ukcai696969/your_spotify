@@ -301,6 +301,17 @@ export const api = {
       retryScheduled: number;
       pendingArtists: number;
       parkedArtists: number;
+      pausedUntil: string | null;
+      pauseReason:
+        | "rate-limit-gate"
+        | "user-quiet"
+        | "hourly-budget"
+        | "daily-budget"
+        | null;
+      batchSize: number;
+      intervalSeconds: number;
+      hourlyBudgetUsed: number;
+      hourlyBudget: number;
     }>("/import/enrichment-status"),
   doImportPrivacy: (files: File[]) => {
     const formData = new FormData();

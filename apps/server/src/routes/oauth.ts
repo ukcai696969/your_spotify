@@ -9,6 +9,7 @@ import {
   storeInUser,
 } from "../database";
 import { getPrivateData } from "../database/queries/privateData";
+import { noteUserSpotifyAction } from "../spotify/enrichmentPacing";
 import { SpotifyMe } from "../tools/apis/spotifyApi";
 import { get, getWithDefault } from "../tools/env";
 import { logger } from "../tools/logger";
@@ -61,6 +62,10 @@ const spotifyCallbackOAuthCookie = z.object({ state: z.string() });
 type OAuthCookie = z.infer<typeof spotifyCallbackOAuthCookie>;
 
 router.get("/spotify", async (req, res) => {
+  // No enrichment user-quiet stamp here: this route is
+  // unauthenticated, so anyone could hit it repeatedly and starve
+  // enrichment. The callback stamps only after a successful code
+  // exchange and /me fetch (a genuine login).
   const isOffline = get("OFFLINE_DEV_ID");
   if (isOffline) {
     const privateData = await getPrivateData();
@@ -114,6 +119,12 @@ router.get("/spotify/callback", withGlobalPreferences, async (req, res) => {
       throw new Error("State does not match");
     }
 
+    // No stamp yet: state alone proves nothing — anyone can mint a
+    // state via the initiation route (or set a matching cookie) and
+    // call back with a garbage code, so stamping here would let
+    // unauthenticated hits starve enrichment. Stamp only after the
+    // code exchange and /me succeed below. Login itself stays
+    // queue-free (direct fetch below).
     logger.info("[oauth] callback: exchanging code");
     const infos = await spotifyProvider.exchangeCode(code, state);
     logger.info("[oauth] callback: code exchanged, fetching /me");
@@ -128,6 +139,9 @@ router.get("/spotify/callback", withGlobalPreferences, async (req, res) => {
       throw new Error(`Spotify /me failed: ${meResponse.status}`);
     }
     const spotifyMe = (await meResponse.json()) as SpotifyMe;
+    // Code exchanged and /me fetched: this is a genuine login, so
+    // enrichment yields around it.
+    noteUserSpotifyAction();
     logger.info("[oauth] callback: got /me, loading user");
     let user = await getUserFromField("spotifyId", spotifyMe.id, false);
     if (!user) {

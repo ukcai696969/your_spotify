@@ -129,6 +129,15 @@ environment variable is required for the app to run as before.
   old favourites you have not played in a long time. The forgotten list can
   be saved back to Spotify as a **rediscover playlist** (creating it may ask
   you to re-authorise Spotify so the app can modify playlists).
+- **File-first history import with slow deferred enrichment** -
+  imported plays are stored immediately with placeholder
+  album/artist details, then enriched from Spotify in tiny batches
+  (default 5 ids every 4 minutes, under hourly/daily quota budgets,
+  pausing around your clicks) so enrichment can never quota-lock
+  playlist creation, login or polling. Polling (including the
+  now-playing page) does not pause enrichment; it just queues ahead
+  of it. Settings shows the waiting count and any pause. Tune with
+  the `ENRICHMENT_*` variables below.
 - **Now-playing public page** — an opt-in public page showing what is
   currently playing, for sharing without giving anyone an account. It is
   **off by default** and only served when `NOW_PLAYING_PUBLIC` is set to
@@ -149,6 +158,10 @@ environment variable is required for the app to run as before.
 | `DISCORD_RECAP_DAY` / `DISCORD_RECAP_HOUR` / `DISCORD_RECAP_MINUTE` | `1` / `9` / `0` | When the weekly recap is sent (day 0=Sun..6=Sat, in your timezone; default Mondays 09:00). Only used when `DISCORD_WEBHOOK_URL` is set. |
 | `TIMEZONE` | `Europe/Paris` | Timezone for recap/streak days. Set `Europe/London` in the UK (or set your timezone in app settings). |
 | `NOW_PLAYING_PUBLIC` | `false` | Set to `true` to enable the public now-playing page. Anything else (or unset) keeps it disabled. |
+| `ENRICHMENT_BATCH_SIZE` | `5` | Tracks/artists per deferred-enrichment batch call (1-10). A batch call costs roughly one Spotify quota unit per id, so this is kept tiny. The effective batch is clamped to the smaller of the hourly/daily budgets, so a budget below the batch size slows enrichment instead of pausing it forever; Settings shows the effective size. |
+| `ENRICHMENT_INTERVAL_SECONDS` | `240` | Seconds between enrichment batches (60-3600). Enrichment is deliberately small and slow so playlist clicks, login and polling keep quota priority. |
+| `ENRICHMENT_HOURLY_BUDGET` / `ENRICHMENT_DAILY_BUDGET` | `90` / `1200` | Rolling caps on enrichment quota units (ids attempted) per hour / per day. |
+| `ENRICHMENT_USER_QUIET_SECONDS` | `120` | Enrichment pauses for this long after a discrete user action (playlist create/update, manual refresh, validated login, play). Polling and now-playing do not trigger this pause. |
 
 ## Deploying this fork (spotify.ukcai.uk)
 

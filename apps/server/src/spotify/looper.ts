@@ -34,6 +34,17 @@ const MAX_PAGES = 5;
 // and let dedup drop the ones already stored. This covers tracks that were
 // still playing (or slow to appear in recently-played) at the last poll.
 const OVERLAP_MS = 1000 * 60 * 60 * 2;
+// Quota cost of polling, honestly: at the default 60s interval the
+// poller spends ~60 single Spotify calls/hour/user (plus rare extra
+// pages). That is the price of fresh plays and it stays — the
+// poller outranks enrichment, which is paced around it. The one
+// wasteful case was the empty-result cross-check below: when
+// nothing is playing it doubled every poll to ~120 calls/hour all
+// night. The cross-check now runs at most once per 15min per user:
+// a stuck cursor hiding plays is still caught within 15min (well
+// inside Spotify's 50-play window), and normal polls are untouched.
+const EMPTY_FALLBACK_MIN_INTERVAL_MS = 15 * 60 * 1000;
+const lastEmptyFallbackAt = new Map<string, number>();
 
 export interface RefreshSummary {
   /** Items Spotify returned (after any cursor fallback filtering). */
@@ -184,8 +195,19 @@ export const refreshUser = async (
   if (items.length === 0 && !options.ignoreCursor) {
     // A 0-item cursor result is ambiguous: genuinely nothing played in the
     // window, or a cursor Spotify is silently returning nothing for.
-    // Cross-check once with no cursor and keep only plays inside the window
-    // we asked about; dedup drops anything already stored.
+    // Cross-check with no cursor (throttled, see
+    // EMPTY_FALLBACK_MIN_INTERVAL_MS) and keep only plays inside the
+    // window we asked about; dedup drops anything already stored.
+    const userKey = user._id.toString();
+    const lastFallback = lastEmptyFallbackAt.get(userKey) ?? 0;
+    if (Date.now() - lastFallback < EMPTY_FALLBACK_MIN_INTERVAL_MS) {
+      logger.debug(
+        `[${user.username}]: Spotify returned 0 items; empty-result cross-check throttled (last ran ${Math.round((Date.now() - lastFallback) / 1000)}s ago), advancing cursor`,
+      );
+      await storeInUser("_id", user._id, { lastTimestamp: Date.now() });
+      return summary;
+    }
+    lastEmptyFallbackAt.set(userKey, Date.now());
     const fallback = await fetchRecentlyPlayed(spotifyApi, user.username, null);
     const inWindow = fallback.filter(
       (item) => new Date(item.played_at).getTime() > after,

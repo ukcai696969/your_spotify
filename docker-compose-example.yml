@@ -23,6 +23,13 @@ services:
       # DISCORD_RECAP_MINUTE: "0"
       # TIMEZONE: Europe/London # recap/streak timezone
       # NOW_PLAYING_PUBLIC: "false" # "true" enables the public now-playing page
+      # Deferred enrichment pacing (defaults shown; small+slow so clicks win;
+      # effective batch is clamped to the smaller hourly/daily budget):
+      # ENRICHMENT_BATCH_SIZE: "5"
+      # ENRICHMENT_INTERVAL_SECONDS: "240"
+      # ENRICHMENT_HOURLY_BUDGET: "90"
+      # ENRICHMENT_DAILY_BUDGET: "1200"
+      # ENRICHMENT_USER_QUIET_SECONDS: "120"
 
   mongo:
     container_name: mongo
